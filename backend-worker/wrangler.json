@@ -6,6 +6,11 @@
   "compatibility_flags": [
     "nodejs_compat"
   ],
+  "assets": {
+    "directory": "../frontend/out",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
   "d1_databases": [
     {
       "binding": "DB",
@@ -41,15 +46,15 @@
     "enabled": true
   },
   "vars": {
-    "CORS_ALLOWED_ORIGINS": "http://localhost:3000,https://curriculum-phi-lovat.vercel.app",
-    "FRONTEND_URL": "https://curriculum-phi-lovat.vercel.app",
+    "CORS_ALLOWED_ORIGINS": "https://crce-curr.crce.workers.dev,http://localhost:3000",
+    "FRONTEND_URL": "https://crce-curr.crce.workers.dev",
     "ENVIRONMENT": "production"
   },
   "env": {
     "production": {
       "vars": {
-        "CORS_ALLOWED_ORIGINS": "https://curriculum-phi-lovat.vercel.app",
-        "FRONTEND_URL": "https://curriculum-phi-lovat.vercel.app",
+        "CORS_ALLOWED_ORIGINS": "https://crce-curr.crce.workers.dev,http://localhost:3000",
+        "FRONTEND_URL": "https://crce-curr.crce.workers.dev",
         "ENVIRONMENT": "production"
       }
     }

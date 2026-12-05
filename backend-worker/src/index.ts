@@ -61,10 +61,17 @@ function isAllowedOrigin(origin: string, env: Env): boolean {
   return false;
 }
 
+function requestOrigin(request: Request): string {
+  return new URL(request.url).origin;
+}
+
 app.use(
   "*",
   cors({
-    origin: (origin, c) => (origin && isAllowedOrigin(origin, c.env) ? origin : undefined),
+    origin: (origin, c) => {
+      if (!origin) return undefined;
+      return origin === requestOrigin(c.req.raw) || isAllowedOrigin(origin, c.env) ? origin : undefined;
+    },
     allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
     allowHeaders: ["Content-Type", "Authorization"],
     exposeHeaders: ["Content-Length"],
@@ -314,7 +321,7 @@ api.post("/auth/token/", async (c) => {
     60 * 60 * 24 * 7
   );
 
-  const cookieBase = "HttpOnly; Path=/; SameSite=None; Secure";
+  const cookieBase = `HttpOnly; Path=/; SameSite=Lax${new URL(c.req.url).protocol === "https:" ? "; Secure" : ""}`;
 
   return new Response(
     JSON.stringify({ access: accessToken, refresh: refreshToken }),
@@ -393,7 +400,7 @@ api.post("/auth/token/revoke/", async (c) => {
 });
 
 api.post("/auth/logout/", async (c) => {
-  const clearBase = "HttpOnly; Path=/; Max-Age=0; SameSite=None; Secure";
+  const clearBase = `HttpOnly; Path=/; Max-Age=0; SameSite=Lax${new URL(c.req.url).protocol === "https:" ? "; Secure" : ""}`;
   return new Response(JSON.stringify({ status: "logged_out" }), {
     status: 200,
     headers: new Headers([
@@ -2382,6 +2389,61 @@ async function generatePdfTask(env: Env, publishedId: string, departmentId: stri
     `).bind(JSON.stringify({ status: "failed", error: err.message, failed_at: new Date().toISOString() }), publishedId).run();
   }
 }
+
+const FRONTEND_DYNAMIC_SHELLS: Array<{ pattern: RegExp; shell: string }> = [
+  { pattern: /^\/admin\/departments\/[^/]+\/preamble\/?$/, shell: "/admin/departments/_/preamble/index.html" },
+  { pattern: /^\/admin\/schemes\/[^/]+\/author\/?$/, shell: "/admin/schemes/_/author/index.html" },
+  { pattern: /^\/admin\/schemes\/[^/]+\/unlock\/?$/, shell: "/admin/schemes/_/unlock/index.html" },
+  { pattern: /^\/courses\/[^/]+\/?$/, shell: "/courses/_/index.html" },
+  { pattern: /^\/print\/course\/[^/]+\/?$/, shell: "/print/course/_/index.html" },
+  { pattern: /^\/print\/reviewer\/course\/[^/]+\/?$/, shell: "/print/reviewer/course/_/index.html" },
+  { pattern: /^\/public\/review\/[^/]+\/?$/, shell: "/public/review/_/index.html" },
+];
+
+function withFrontendHeaders(response: Response, pathname: string, status = response.status): Response {
+  const headers = new Headers(response.headers);
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("X-Frame-Options", "DENY");
+  headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  if (pathname.startsWith("/_next/static/")) {
+    headers.set("Cache-Control", "public, max-age=31536000, immutable");
+  } else if (headers.get("Content-Type")?.includes("text/html") || !pathname.startsWith("/_next/")) {
+    headers.set("Cache-Control", "public, max-age=0, must-revalidate");
+  }
+  return new Response(response.body, { status, statusText: response.statusText, headers });
+}
+
+async function serveFrontend(c: Context<{ Bindings: Env; Variables: Variables }>): Promise<Response> {
+  if (!c.env.ASSETS) return c.notFound();
+  const url = new URL(c.req.url);
+  const direct = await c.env.ASSETS.fetch(c.req.raw);
+  if (direct.status !== 404) return withFrontendHeaders(direct, url.pathname);
+
+  const dynamic = FRONTEND_DYNAMIC_SHELLS.find((entry) => entry.pattern.test(url.pathname));
+  if (dynamic) {
+    const shellUrl = new URL(dynamic.shell, url);
+    shellUrl.search = url.search;
+    const shell = await c.env.ASSETS.fetch(new Request(shellUrl.toString(), {
+      method: c.req.method,
+      headers: c.req.raw.headers,
+    }));
+    if (shell.ok) return withFrontendHeaders(shell, url.pathname, 200);
+  }
+
+  const notFoundUrl = new URL("/404.html", url);
+  const notFound = await c.env.ASSETS.fetch(new Request(notFoundUrl.toString(), {
+    method: c.req.method,
+    headers: c.req.raw.headers,
+  }));
+  return withFrontendHeaders(notFound, url.pathname, 404);
+}
+
+app.all("*", async (c) => {
+  if (c.req.method !== "GET" && c.req.method !== "HEAD") return c.notFound();
+  return serveFrontend(c);
+});
 
 export default {
   fetch: app.fetch,

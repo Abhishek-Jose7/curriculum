@@ -4,6 +4,7 @@ export type WorkflowDecision = "REQUEST_CHANGES" | "APPROVE" | "REJECT" | "PUBLI
 
 export type Env = {
   DB: D1Database;
+  ASSETS?: Fetcher;
   FILES_KV?: KVNamespace;
   AUTH_JWT_SECRET: string;
   FRONTEND_URL?: string;

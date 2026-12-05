@@ -1,11 +1,10 @@
-import { AppShell } from "@/components/layout/app-shell";
-import { CurriculumEditor } from "@/components/curriculum/curriculum-editor";
+import { CourseEditorRuntime } from "@/components/runtime-route-pages";
 
-export default async function CourseEditorPage({ params }: { params: Promise<{ id: string }> }) {
-  const { id } = await params;
-  return (
-    <AppShell>
-      <CurriculumEditor courseId={id} />
-    </AppShell>
-  );
+export function generateStaticParams() {
+  return [{ id: "_" }];
 }
+
+export default function CourseEditorPage() {
+  return <CourseEditorRuntime />;
+}
+

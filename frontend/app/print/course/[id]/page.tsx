@@ -1,8 +1,10 @@
-import { CoursePrint } from "@/components/print/course-print";
-import { getCourseForPrint, printAcademicYear, printDepartment } from "@/lib/print-fixture";
+import { CoursePrintRuntime } from "@/components/runtime-route-pages";
 
-export default async function CoursePrintPage({ params }: { params: Promise<{ id: string }> }) {
-  const { id } = await params;
-  const course = await getCourseForPrint(id);
-  return <CoursePrint course={course} department={printDepartment} academicYear={printAcademicYear} />;
+export function generateStaticParams() {
+  return [{ id: "_" }];
 }
+
+export default function CoursePrintPage() {
+  return <CoursePrintRuntime />;
+}
+

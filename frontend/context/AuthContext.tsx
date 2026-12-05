@@ -24,7 +24,7 @@ function sameUser(a: AuthUser | null, b: AuthUser | null) {
 function clearAccessCookie() {
   if (typeof document === "undefined" || typeof window === "undefined") return;
   const secure = window.location.protocol === "https:";
-  document.cookie = `curriculum_access=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=${secure ? "None" : "Lax"}${secure ? "; Secure" : ""}`;
+  document.cookie = `curriculum_access=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${secure ? "; Secure" : ""}`;
 }
 
 export type AuthUser = {
