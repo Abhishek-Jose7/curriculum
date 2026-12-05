@@ -6,6 +6,9 @@ import { AuthProvider } from "@/context";
 export const metadata: Metadata = {
   title: "Curriculum Management",
   description: "Structured curriculum workflow and publishing system",
+  icons: {
+    icon: "/icon.svg",
+  },
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
