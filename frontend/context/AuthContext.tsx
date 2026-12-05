@@ -27,6 +27,10 @@ function clearAccessCookie() {
   document.cookie = `curriculum_access=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${secure ? "; Secure" : ""}`;
 }
 
+function isLoginPath(pathname: string): boolean {
+  return pathname.replace(/\/+$/, "") === "/login";
+}
+
 export type AuthUser = {
   id: string;
   email: string;
@@ -83,7 +87,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           // Clear HttpOnly cookie by clearing the document.cookie record
           clearAccessCookie();
           // Redirect to login only if not already there
-          if (window.location.pathname !== "/login") {
+          if (!isLoginPath(window.location.pathname)) {
             window.location.href = "/login";
           }
         }
@@ -101,7 +105,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         window.localStorage.removeItem(USER_STORAGE_KEY);
         window.localStorage.removeItem("accessToken");
         clearAccessCookie();
-        if (window.location.pathname !== "/login") {
+        if (!isLoginPath(window.location.pathname)) {
           window.location.href = "/login";
         }
       }

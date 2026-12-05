@@ -1,5 +1,9 @@
 import { API_URL } from "./api-base";
 
+function isLoginPath(pathname: string): boolean {
+  return pathname.replace(/\/+$/, "") === "/login";
+}
+
 export type ApiOptions = RequestInit & { token?: string };
 
 export async function apiFetch<T>(path: string, options: ApiOptions = {}): Promise<T> {
@@ -27,7 +31,7 @@ export async function apiFetch<T>(path: string, options: ApiOptions = {}): Promi
       window.localStorage.removeItem("accessToken");
       const isSecure = window.location.protocol === "https:";
       document.cookie = `curriculum_access=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${isSecure ? "; Secure" : ""}`;
-      if (window.location.pathname !== "/login") {
+      if (!isLoginPath(window.location.pathname)) {
         window.location.href = "/login";
       }
     }
