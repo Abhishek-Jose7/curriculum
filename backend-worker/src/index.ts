@@ -2421,9 +2421,12 @@ async function serveFrontend(c: Context<{ Bindings: Env; Variables: Variables }>
   const direct = await c.env.ASSETS.fetch(c.req.raw);
   if (direct.status !== 404) return withFrontendHeaders(direct, url.pathname);
 
-  const dynamic = FRONTEND_DYNAMIC_SHELLS.find((entry) => entry.pattern.test(url.pathname));
+  const navigationPayload = url.pathname.endsWith("/index.txt");
+  const pagePath = navigationPayload ? url.pathname.slice(0, -"index.txt".length) : url.pathname;
+  const dynamic = FRONTEND_DYNAMIC_SHELLS.find((entry) => entry.pattern.test(pagePath));
   if (dynamic) {
-    const shellUrl = new URL(dynamic.shell, url);
+    const shellPath = navigationPayload ? dynamic.shell.replace(/index\.html$/, "index.txt") : dynamic.shell;
+    const shellUrl = new URL(shellPath, url);
     shellUrl.search = url.search;
     const shell = await c.env.ASSETS.fetch(new Request(shellUrl.toString(), {
       method: c.req.method,
