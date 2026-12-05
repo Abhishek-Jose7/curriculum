@@ -2,14 +2,17 @@ import { Hono } from "hono";
 import type { Context, Next } from "hono";
 import { cors } from "hono/cors";
 import { BaseRepository, normalizeValue } from "./repositories/base";
-import { CoursesRepository, ReviewerRepository, WorkflowRepository } from "./repositories/curriculum";
+import { CoursesRepository, ReviewerRepository } from "./repositories/curriculum";
 import { schemesRoutes } from "./routes/schemes";
+import { cohortsRoutes, getCatalogSchemeAccess, isCourseInLatestCatalog } from "./routes/cohorts";
 import { generateCourseCode, findPreviousMatches, copyDetailedContent } from "./services/courseCode";
 import { PreamblesRepository, TeachingComponentsRepository, CompileOrderRepository, SchemesRepository } from "./repositories/schemes";
 import { VERTICAL_SUBVERTICALS, type Vertical, type SubVertical, type TeachingComponentInput, PAIR_SEMESTERS, type YearOfStudy } from "./types/scheme";
-import { requireAuth, signJwt, isAcademicAdmin, verifyJwt, requireRole, loadCourseScope, requireCourseView, requireCourseEdit, timingSafeEqual, invalidateUserCache } from "./middleware/auth";
+import { requireAuth, signJwt, isAcademicAdmin, verifyJwt, requireRole, loadCourseScope, requireCourseView, requireCourseEdit, timingSafeEqual, invalidateUserCache, type CourseScope } from "./middleware/auth";
 import { verifyPassword, hashPassword } from "./services/auth";
 import { createCourseVersion, diffSnapshots } from "./services/courseVersions";
+import { canEditSyllabus, missingSyllabusFields, reviewTarget } from "./services/courseWorkflow";
+import { BookletNotReady, collectBooklet } from "./services/booklets";
 import { generatePin, generateReviewLinkIfMissing, isLocked, lockoutSecondsRemaining, signReviewSession, verifyReviewSession, REVIEW_PIN_CONSTANTS } from "./services/reviewSession";
 import { crudRoute } from "./routes/generic";
 import { cacheMiddleware, memGet, memSet, memClear, purgeEdgeCache } from "./middleware/cache";
@@ -102,17 +105,12 @@ async function serveFont(c: any) {
     }
   } catch (e) {}
 
-  // 2. Try KV / R2 storage fallback
+  // 2. Try Workers KV.
   const storageKey = `fonts/${name}`;
   let fontBuffer: ArrayBuffer | null = null;
 
   try {
-    if (c.env.BUCKET) {
-      const fontObject = await c.env.BUCKET.get(storageKey);
-      if (fontObject) {
-        fontBuffer = await fontObject.arrayBuffer();
-      }
-    } else if (c.env.FILES_KV) {
+    if (c.env.FILES_KV) {
       fontBuffer = await c.env.FILES_KV.get(storageKey, "arrayBuffer");
     }
   } catch (e) {
@@ -139,13 +137,7 @@ async function serveFont(c: any) {
         if (response.ok) {
           fontBuffer = await response.arrayBuffer();
           // Write to durable store asynchronously so user doesn't wait
-          if (c.env.BUCKET && fontBuffer) {
-            c.executionCtx.waitUntil(
-              c.env.BUCKET.put(storageKey, fontBuffer.slice(0), {
-                httpMetadata: { contentType: "font/ttf" }
-              })
-            );
-          } else if (c.env.FILES_KV && fontBuffer) {
+          if (c.env.FILES_KV && fontBuffer) {
             c.executionCtx.waitUntil(
               c.env.FILES_KV.put(storageKey, fontBuffer.slice(0))
             );
@@ -511,64 +503,72 @@ async function handleSetPreamble(c: Context<{ Bindings: Env; Variables: Variable
   return c.json({ department_id: id, content });
 }
 
-const handleCreateAcademicYear = async (c: any) => {
-  if (!isAcademicAdmin(c.get("user"))) return c.json({ detail: "Permission denied." }, 403);
-  try {
-    const body = await c.req.json();
-    const newAy = await new BaseRepository(
-      c.env.DB,
-      "academic_years",
-      ["name", "starts_on", "ends_on", "is_active"],
-      ["is_active"]
-    ).create(body);
+type AcademicSessionInput = { name: string; starts_on: string; ends_on: string; is_active: boolean | number };
 
-    const countRes = (await c.env.DB.prepare(
-      "SELECT COUNT(*) AS count FROM academic_years WHERE id != ?"
-    ).bind((newAy as any).id).first()) as any;
-    const count = countRes?.count ?? 0;
+function isCalendarDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(value);
+  return Number.isFinite(date.valueOf()) && date.toISOString().slice(0, 10) === value;
+}
 
-    if (count === 0) {
-      const depts = await c.env.DB.prepare("SELECT id FROM departments").all();
-      for (const dept of (depts.results ?? []) as any[]) {
-        const stmts: any[] = [];
-        for (let semNumber = 1; semNumber <= 8; semNumber++) {
-          const semId = crypto.randomUUID();
-          stmts.push(
-            c.env.DB.prepare(
-              "INSERT INTO semesters (id, department_id, academic_year_id, number, title, ordinance) VALUES (?, ?, ?, ?, ?, ?)"
-            ).bind(semId, dept.id, (newAy as any).id, semNumber, `Semester ${semNumber}`, "")
-          );
-          const c1Id = crypto.randomUUID();
-          stmts.push(
-            c.env.DB.prepare(
-              `INSERT INTO courses (id, semester_id, code, title, course_type, credits, lecture_hours, tutorial_hours, status)
-               VALUES (?, ?, ?, ?, 'THEORY', 4, 3, 1, 'DRAFT')`
-            ).bind(c1Id, semId, `SUB${semNumber}01`, `Subject ${semNumber}.1`)
-          );
-          const c2Id = crypto.randomUUID();
-          stmts.push(
-            c.env.DB.prepare(
-              `INSERT INTO courses (id, semester_id, code, title, course_type, credits, practical_hours, status)
-               VALUES (?, ?, ?, ?, 'LAB', 2, 4, 'DRAFT')`
-            ).bind(c2Id, semId, `SUB${semNumber}02`, `Subject ${semNumber}.2 Lab`)
-          );
-        }
-        await c.env.DB.batch(stmts);
-      }
-    }
-
-    return c.json(newAy, 201);
-  } catch (err: any) {
-    const msg = err?.message || String(err);
-    if (msg.includes("UNIQUE constraint failed") || msg.includes("SQLITE_CONSTRAINT")) {
-      return c.json({ detail: "A record with this identifier or semester number already exists for this selection." }, 400);
-    }
-    return c.json({ detail: msg }, 400);
+async function saveAcademicSession(c: Context<{ Bindings: Env; Variables: Variables }>, existingId?: string) {
+  const db = c.env.DB;
+  const body = await readJsonBody<Partial<AcademicSessionInput>>(c);
+  if (!body) return c.json({ detail: "Enter the academic session and its dates." }, 400);
+  const existing = existingId
+    ? await db.prepare("SELECT * FROM academic_years WHERE id = ?").bind(existingId).first<AcademicSessionInput>()
+    : null;
+  if (existingId && !existing) return c.json({ detail: "Academic session not found." }, 404);
+  const { name, starts_on: starts, ends_on: ends, is_active: active } = { ...existing, ...body };
+  if (!isCalendarDate(starts) || !isCalendarDate(ends) || starts >= ends) {
+    return c.json({ detail: "Enter valid dates with the start before the end of the academic session." }, 400);
   }
-};
+  const startYear = Number(starts.slice(0, 4));
+  const fullLabel = `${startYear}-${startYear + 1}`;
+  const label = `${startYear}-${String(startYear + 1).slice(-2)}`;
+  const submittedLabel = typeof name === "string" ? name.trim().replace(/[–—]/g, "-") : "";
+  if (submittedLabel !== label && submittedLabel !== fullLabel) {
+    return c.json({ detail: `Use ${label} as the session name for these start dates.` }, 400);
+  }
+  if (existing && existing.starts_on.slice(0, 4) !== starts.slice(0, 4)) {
+    return c.json({ detail: "Create a separate session to change the starting calendar year." }, 409);
+  }
+  const id = existingId ?? crypto.randomUUID();
+  const overlap = await db.prepare("SELECT id FROM academic_years WHERE id <> ? AND starts_on <= ? AND ends_on >= ? LIMIT 1")
+    .bind(id, ends, starts).first();
+  if (overlap) return c.json({ detail: "These dates overlap an existing academic session." }, 409);
+  const isActive = active === true || active === 1 ? 1 : 0;
+  const save = existing
+    ? db.prepare("UPDATE academic_years SET name = ?, starts_on = ?, ends_on = ?, is_active = ? WHERE id = ? RETURNING *")
+    : db.prepare("INSERT INTO academic_years (name, starts_on, ends_on, is_active, id) VALUES (?, ?, ?, ?, ?) RETURNING *");
+  const statements = isActive ? [db.prepare("UPDATE academic_years SET is_active = 0 WHERE is_active = 1 AND id <> ?").bind(id)] : [];
+  statements.push(save.bind(label, starts, ends, isActive, id));
+  try {
+    const results = await db.batch(statements);
+    return c.json(results.at(-1)?.results[0], existing ? 200 : 201);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("UNIQUE")) {
+      return c.json({ detail: "This academic session already exists." }, 409);
+    }
+    throw error;
+  }
+}
 
-api.post("/academic-years", handleCreateAcademicYear);
-api.post("/academic-years/", handleCreateAcademicYear);
+api.post("/academic-years", requireRole("ADMIN"), (c) => saveAcademicSession(c));
+api.post("/academic-years/", requireRole("ADMIN"), (c) => saveAcademicSession(c));
+api.patch("/academic-years/:id/", requireRole("ADMIN"), (c) => saveAcademicSession(c, c.req.param("id")));
+api.put("/academic-years/:id/", requireRole("ADMIN"), (c) => saveAcademicSession(c, c.req.param("id")));
+api.delete("/academic-years/:id/", requireRole("ADMIN"), async (c) => {
+  const id = c.req.param("id");
+  const result = await c.env.DB.prepare(`
+    DELETE FROM academic_years WHERE id = ? AND is_active = 0
+      AND NOT EXISTS (SELECT 1 FROM semesters WHERE academic_year_id = ?)
+      AND NOT EXISTS (SELECT 1 FROM cohorts WHERE entering_academic_year_id = ?)
+      AND NOT EXISTS (SELECT 1 FROM published_curricula WHERE academic_year_id = ?)
+  `).bind(id, id, id, id).run();
+  if (!result.meta.changes) return c.json({ detail: "Only unused, inactive sessions can be deleted." }, 409);
+  return c.body(null, 204);
+});
 
 const ayRoute = crudRoute("academic_years", ["name", "starts_on", "ends_on", "is_active"], ["is_active"], true);
 api.route("/academic-years", ayRoute);
@@ -580,7 +580,7 @@ api.post("/academic-years/:id/rollover/", requireRole("ADMIN"), async (c) => {
     const targetAy = await c.env.DB.prepare("SELECT * FROM academic_years WHERE id = ?").bind(targetAyId).first<any>();
     if (!targetAy) return c.json({ detail: "Not found." }, 404);
 
-    const priorYear = await c.env.DB.prepare("SELECT * FROM academic_years WHERE id != ? ORDER BY starts_on DESC LIMIT 1").bind(targetAyId).first<any>();
+    const priorYear = await c.env.DB.prepare("SELECT * FROM academic_years WHERE starts_on < ? ORDER BY starts_on DESC LIMIT 1").bind(targetAy.starts_on).first<any>();
     if (!priorYear) {
       return c.json({ message: "No prior academic year to clone from", semesters_cloned: 0, courses_cloned: 0 });
     }
@@ -595,7 +595,7 @@ api.post("/academic-years/:id/rollover/", requireRole("ADMIN"), async (c) => {
       const semResult = await c.env.DB.prepare(`
         INSERT INTO semesters (id, department_id, academic_year_id, number, title, ordinance)
         VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(department_id, academic_year_id, number) DO NOTHING
+        ON CONFLICT(department_id, academic_year_id, number) WHERE academic_year_id IS NOT NULL DO NOTHING
         RETURNING *
       `).bind(newSemId, priorSem.department_id, targetAy.id, priorSem.number, priorSem.title, priorSem.ordinance).first<any>();
 
@@ -638,7 +638,7 @@ api.post("/academic-years/:id/rollover/", requireRole("ADMIN"), async (c) => {
           if (!rows.results?.length) return;
           const stmts = rows.results.map(row => {
             const newId = crypto.randomUUID();
-            const cols = ["id", parentCol, ...fields];
+            const cols = ["id", parentCol, ...fields].map((column) => `"${column}"`);
             const vals = [newId, newParentId, ...fields.map(f => row[f])];
             const qs = cols.map(() => "?").join(", ");
             return c.env.DB.prepare(`INSERT INTO ${table} (${cols.join(", ")}) VALUES (${qs})`).bind(...vals);
@@ -646,7 +646,9 @@ api.post("/academic-years/:id/rollover/", requireRole("ADMIN"), async (c) => {
           await c.env.DB.batch(stmts);
         };
 
-        await cloneChild("course_outcomes", "course_id", origCourse.id, newCourseId, ["code", "description", "bloom_level", "sort_order"]);
+        await cloneChild("course_outcomes", "course_id", origCourse.id, newCourseId, ["code", "description", "bloom_level", "sort_order", "po_map"]);
+        await cloneChild("experiments", "course_id", origCourse.id, newCourseId, ["number", "title", "description", "hours"]);
+        await cloneChild("course_teaching_components", "course_id", origCourse.id, newCourseId, ["component_type", "hours", "ise_marks", "mse_marks", "ese_min_marks", "ese_max_marks", "total_marks", "credit_points", "sort_order"]);
         await cloneChild("assessment_schemes", "course_id", origCourse.id, newCourseId, ["component", "marks", "description", "sort_order"]);
         await cloneChild("reference_books", "course_id", origCourse.id, newCourseId, ["title", "authors", "publisher", "edition", "year", "is_textbook", "sort_order"]);
         
@@ -657,7 +659,7 @@ api.post("/academic-years/:id/rollover/", requireRole("ADMIN"), async (c) => {
           for (const m of oldModules.results) {
             const nmId = crypto.randomUUID();
             modMap.set(m.id, nmId);
-            modStmts.push(c.env.DB.prepare(`INSERT INTO modules (id, course_id, number, title, contact_hours, content, references) VALUES (?, ?, ?, ?, ?, ?, ?)`).bind(nmId, newCourseId, m.number, m.title, m.contact_hours, m.content, m.references));
+            modStmts.push(c.env.DB.prepare(`INSERT INTO modules (id, course_id, number, title, contact_hours, content, "references") VALUES (?, ?, ?, ?, ?, ?, ?)`).bind(nmId, newCourseId, m.number, m.title, m.contact_hours, m.content, m.references));
           }
           await c.env.DB.batch(modStmts);
 
@@ -692,6 +694,16 @@ api.post("/academic-years/:id/rollover/", requireRole("ADMIN"), async (c) => {
 });
 
 const semestersRoute = crudRoute("semesters", ["department_id", "academic_year_id", "number", "title", "ordinance"], ["department_id", "academic_year_id", "number"], true);
+api.use("/semesters/*", async (c, next) => {
+  if (c.req.method === "GET" || c.req.path.endsWith("/initialize-year/")) return next();
+  if (c.get("user").role !== "ADMIN") return c.json({ detail: "Ask an administrator to manage legacy semester records." }, 403);
+  const id = c.req.path.split("/").filter(Boolean)[2];
+  if (id) {
+    const semester = await c.env.DB.prepare("SELECT scheme_id FROM semesters WHERE id = ?").bind(id).first<{ scheme_id: string | null }>();
+    if (semester?.scheme_id) return c.json({ detail: "Manage this semester from its scheme." }, 409);
+  }
+  return next();
+});
 api.route("/semesters", semestersRoute);
 api.route("/semesters/", semestersRoute);
 
@@ -701,6 +713,8 @@ api.route("/curriculum-templates/", templatesRoute);
 
 api.route("/curriculum-schemes", schemesRoutes);
 api.route("/curriculum-schemes/", schemesRoutes);
+api.route("/cohorts", cohortsRoutes);
+api.route("/cohorts/", cohortsRoutes);
 
 api.get("/notifications/", async (c) => {
   const user = c.get("user");
@@ -809,7 +823,7 @@ api.post("/courses/", async (c) => {
     }
     const scheme = await SchemesRepository.get(c.env.DB, body.scheme_id);
     if (!scheme) return c.json({ detail: "Scheme not found." }, 404);
-    if (user.role === "HOD" && user.department_id && user.department_id !== scheme.department_id) {
+    if (!await canAuthorScheme(c.env.DB, user, scheme.id, scheme.department_id)) {
       return c.json({ error: "DEPARTMENT_MISMATCH", detail: "Department mismatch." }, 403);
     }
 
@@ -852,7 +866,7 @@ api.post("/courses/", async (c) => {
     }
 
     const collision = await c.env.DB
-      .prepare("SELECT 1 FROM courses c JOIN semesters s ON c.semester_id = s.id WHERE s.scheme_id = ? AND c.code = ?")
+      .prepare("SELECT 1 FROM courses c JOIN semesters s ON c.semester_id = s.id WHERE s.scheme_id = ? AND c.code = ? COLLATE NOCASE")
       .bind(body.scheme_id, code)
       .first();
     if (collision) {
@@ -896,10 +910,11 @@ api.post("/courses/", async (c) => {
   // Legacy fallback creation
   if (!isAcademicAdmin(user)) return c.json({ detail: "Permission denied." }, 403);
   if (!body.faculty_user_id) return c.json({ error: "TEACHER_REQUIRED" }, 400);
-  const semester = await c.env.DB.prepare("SELECT department_id FROM semesters WHERE id = ?").bind(body.semester_id ?? body.semester).first<any>();
+  const semester = await c.env.DB.prepare("SELECT department_id, scheme_id FROM semesters WHERE id = ?").bind(body.semester_id ?? body.semester).first<any>();
   const teacher = await c.env.DB.prepare("SELECT department_id, role, is_active FROM profiles WHERE id = ?").bind(body.faculty_user_id).first<any>();
   if (!teacher || teacher.role !== "FACULTY" || !teacher.is_active) return c.json({ error: "TEACHER_INVALID" }, 400);
   if (!semester || teacher.department_id !== semester.department_id) return c.json({ error: "TEACHER_DEPARTMENT_MISMATCH" }, 400);
+  if (semester.scheme_id) return c.json({ detail: "Add this subject from the scheme's catalog workspace." }, 409);
   if (!isDepartmentAdmin(user, semester.department_id)) {
     return c.json({ detail: "Permission denied." }, 403);
   }
@@ -937,8 +952,11 @@ api.patch("/courses/:id/shell", requireRole("ADMIN", "HOD"), async (c) => {
 
   if (!course) return c.json({ detail: "Course not found." }, 404);
 
-  if (user.role === "HOD" && user.department_id && user.department_id !== course.department_id) {
+  if (!course.scheme_id || !await canAuthorScheme(c.env.DB, user, course.scheme_id, course.department_id)) {
     return c.json({ error: "DEPARTMENT_MISMATCH", detail: "Department mismatch." }, 403);
+  }
+  if (!canEditSyllabus(course.status) || await isCourseInLatestCatalog(c.env.DB, course.scheme_id, courseId)) {
+    return c.json({ detail: "This subject shell is locked because it is in use or already released." }, 409);
   }
 
   const updates: string[] = [];
@@ -1013,7 +1031,7 @@ const handleAssignFaculty = async (c: Context<{ Bindings: Env; Variables: Variab
   const courseId = c.req.param("id") as string;
 
   const courseRow = await c.env.DB
-    .prepare("SELECT c.semester_id, s.department_id, s.is_unlocked FROM courses c JOIN semesters s ON c.semester_id = s.id WHERE c.id = ?")
+    .prepare("SELECT c.semester_id, s.department_id, s.scheme_id, s.number AS semester_number, s.is_unlocked FROM courses c JOIN semesters s ON c.semester_id = s.id WHERE c.id = ?")
     .bind(courseId)
     .first<any>();
 
@@ -1025,11 +1043,13 @@ const handleAssignFaculty = async (c: Context<{ Bindings: Env; Variables: Variab
     return c.json({ detail: "Permission denied." }, 403);
   }
 
-  if (courseRow.is_unlocked === 0) {
+  if (courseRow.scheme_id && courseRow.is_unlocked === 0) {
     return c.json({ error: "SEMESTER_LOCKED", detail: "This semester isn't unlocked yet." }, 400);
   }
 
   if (facultyUserId) {
+    const blocking = await catalogWorkBlocker(c.env.DB, courseRow.scheme_id, courseRow.semester_number, courseId);
+    if (blocking) return c.json({ detail: blocking }, 409);
     const teacher = await c.env.DB.prepare("SELECT department_id, role, is_active FROM profiles WHERE id = ?").bind(facultyUserId).first<any>();
     if (!teacher || teacher.role !== "FACULTY" || !teacher.is_active) return c.json({ error: "TEACHER_INVALID" }, 400);
     if (teacher.department_id !== courseRow.department_id) return c.json({ error: "TEACHER_DEPARTMENT_MISMATCH" }, 400);
@@ -1081,6 +1101,9 @@ async function handleCopyFrom(c: Context<{ Bindings: Env; Variables: Variables }
   if (!canCopy) {
     return c.json({ error: "NOT_ASSIGNED", detail: "You are not assigned to author this course." }, 403);
   }
+  const targetScope = await loadCourseScope(c.env.DB, targetCourseId);
+  const catalogBlock = targetScope && await catalogWorkBlocker(c.env.DB, targetScope.scheme_id, targetScope.semester_number, targetCourseId);
+  if (catalogBlock) return c.json({ detail: catalogBlock }, 409);
 
   const matches = await findPreviousMatches(c.env.DB, targetCourseId);
   const isValidMatch = matches.some((m) => m.course_id === previousCourseId);
@@ -1201,10 +1224,26 @@ api.post("/courses/:id/submit/", async (c) => {
   const id = c.req.param("id");
   const access = await requireCourseEdit(c, id);
   if (access.response) return access.response;
-  const course = await c.env.DB.prepare("UPDATE courses SET status = 'SUBMITTED' WHERE id = ? RETURNING *").bind(id).first<any>();
-  if (!course) return c.json({ detail: "Not found." }, 404);
-  await createCourseVersion(c.env.DB, course.id, c.get("user"), "Submitted for review");
-  return c.json(await new CoursesRepository(c.env.DB).detail(course.id));
+  const blocking = await catalogWorkBlocker(c.env.DB, access.scope!.scheme_id, access.scope!.semester_number, id);
+  if (blocking) return c.json({ detail: blocking }, 409);
+  const draft = await new CoursesRepository(c.env.DB).detail(id);
+  if (!draft) return c.json({ detail: "Course not found." }, 404);
+  const missing = missingSyllabusFields(draft);
+  if (missing.length) return c.json({ detail: `Complete ${missing.join(", ")} before submitting.`, missing }, 422);
+  const [updated] = await c.env.DB.batch([
+    c.env.DB.prepare(`
+      UPDATE courses SET status = 'SUBMITTED', updated_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND status = ? AND updated_at = ? AND faculty_user_id IS ?
+    `).bind(id, access.scope!.status, draft.updated_at, access.scope!.faculty_user_id),
+    c.env.DB.prepare(`
+      INSERT INTO notifications (user_id, title, body, link)
+      SELECT id, 'Syllabus to review', ?, ? FROM profiles
+      WHERE changes() = 1 AND role = 'HOD' AND is_active = 1 AND department_id = ?
+    `).bind(`${draft.code} · ${draft.title}`, `/review?course=${encodeURIComponent(id)}`, access.scope!.department_id),
+  ]);
+  if (!updated.meta.changes) return c.json({ detail: "This syllabus changed. Reload before submitting." }, 409);
+  await createCourseVersion(c.env.DB, id, c.get("user"), "Submitted for review", { ...draft, status: "SUBMITTED" });
+  return c.json(await new CoursesRepository(c.env.DB).detail(id));
 });
 
 api.post("/courses/:id/reopen/", async (c) => {
@@ -1214,8 +1253,8 @@ api.post("/courses/:id/reopen/", async (c) => {
   const scope = await loadCourseScope(c.env.DB, id);
   if (!scope) return c.json({ detail: "Not found." }, 404);
   if (!isDepartmentAdmin(admin, scope.department_id)) return c.json({ detail: "Permission denied." }, 403);
-  const course = await c.env.DB.prepare("UPDATE courses SET status = 'CHANGES_REQUESTED', approved_by_user_id = NULL, approved_at = NULL WHERE id = ? RETURNING *").bind(id).first<any>();
-  if (!course) return c.json({ detail: "Not found." }, 404);
+  const course = await c.env.DB.prepare("UPDATE courses SET status = 'CHANGES_REQUESTED', approved_by_user_id = NULL, approved_at = NULL WHERE id = ? AND status = 'APPROVED' RETURNING *").bind(id).first<any>();
+  if (!course) return c.json({ detail: "Only an approved syllabus can be reopened here." }, 409);
   await createCourseVersion(c.env.DB, course.id, c.get("user"), "Reopened by administrator");
   return c.json(await new CoursesRepository(c.env.DB).detail(course.id));
 });
@@ -1368,7 +1407,13 @@ api.post("/courses/:id/rollback/", async (c) => {
   const version = await c.env.DB.prepare("SELECT * FROM course_versions WHERE course_id = ? AND id = ?").bind(id, body.version_id).first<any>();
   if (!version) return c.json({ detail: "Version not found." }, 404);
   const snapshot = JSON.parse(version.snapshot);
-  await new CoursesRepository(c.env.DB).update(c.req.param("id"), snapshot.course ?? snapshot);
+  if (!canEditSyllabus(scope.status)) return c.json({ detail: "Reopen this syllabus before restoring an older draft." }, 409);
+  const blocking = await catalogWorkBlocker(c.env.DB, scope.scheme_id, scope.semester_number, scope.id);
+  if (blocking) return c.json({ detail: blocking }, 409);
+  const bodyToRestore = { ...snapshot, ...snapshot.course };
+  if (!await syncCourse(c.env.DB, scope, sanitizeCoursePayload(bodyToRestore, admin, scope))) {
+    return c.json({ detail: "The syllabus changed. Reload before restoring a version." }, 409);
+  }
   await createCourseVersion(c.env.DB, c.req.param("id"), c.get("user"), `Rolled back to version ${version.version_number}`);
   return c.json(await new CoursesRepository(c.env.DB).detail(c.req.param("id")));
 });
@@ -1377,10 +1422,14 @@ api.post("/courses/:id/autosave/", async (c) => {
   const id = c.req.param("id");
   const access = await requireCourseEdit(c, id);
   if (access.response) return access.response;
+  const blocking = await catalogWorkBlocker(c.env.DB, access.scope!.scheme_id, access.scope!.semester_number, id);
+  if (blocking) return c.json({ detail: blocking }, 409);
   const raw = await readJsonBody<any>(c);
   if (!raw) return c.json({ detail: "Invalid request body." }, 400);
-  const data = sanitizeCoursePayload(raw, c.get("user"));
-  await syncCourse(c.env.DB, id, data);
+  const data = sanitizeCoursePayload(raw, c.get("user"), access.scope!);
+  if (!await syncCourse(c.env.DB, access.scope!, data)) {
+    return c.json({ detail: "This syllabus changed. Reload before continuing." }, 409);
+  }
   // Read the course once and reuse it as the version snapshot.
   const detail = await new CoursesRepository(c.env.DB).detail(id);
   await createCourseVersion(c.env.DB, id, c.get("user"), data.change_summary ?? "Autosaved draft", detail);
@@ -1482,22 +1531,51 @@ api.post("/approval-workflows/", async (c) => {
   if (!isAcademicAdmin(user)) return c.json({ detail: "Permission denied." }, 403);
   const body = await readJsonBody<{ course: string; decision: WorkflowDecision; note?: string }>(c);
   if (!body || !body.course) return c.json({ detail: "course is required." }, 400);
-  const transitions: Record<WorkflowDecision, string> = { REQUEST_CHANGES: "CHANGES_REQUESTED", APPROVE: "APPROVED", REJECT: "CHANGES_REQUESTED", PUBLISH: "PUBLISHED" };
-  const to = transitions[body.decision];
-  if (!to) return c.json({ detail: "Invalid decision." }, 400);
-  const course = await c.env.DB.prepare("SELECT * FROM courses WHERE id = ?").bind(body.course).first<any>();
-  if (!course) return c.json({ detail: "Course not found." }, 404);
   const scope = await loadCourseScope(c.env.DB, body.course);
-  if (!scope || !isDepartmentAdmin(user, scope.department_id)) {
+  if (!scope) return c.json({ detail: "Course not found." }, 404);
+  if (!isDepartmentAdmin(user, scope.department_id)) {
     return c.json({ detail: "Permission denied." }, 403);
   }
-  await c.env.DB.prepare("UPDATE courses SET status = ?, approved_by_user_id = CASE WHEN ? = 'APPROVED' THEN ? ELSE approved_by_user_id END, approved_at = CASE WHEN ? = 'APPROVED' THEN CURRENT_TIMESTAMP ELSE approved_at END WHERE id = ?").bind(to, to, c.get("user").id, to, body.course).run();
-  const workflow = await new WorkflowRepository(c.env.DB).create({ course_id: body.course, actor_user_id: c.get("user").id, from_status: course.status, to_status: to, decision: body.decision, note: body.note ?? "" });
+  const blocking = await catalogWorkBlocker(c.env.DB, scope.scheme_id, scope.semester_number, scope.id);
+  if (blocking) return c.json({ detail: blocking }, 409);
+  const note = typeof body.note === "string" ? body.note.trim() : "";
+  const to = reviewTarget(scope.status, body.decision, note);
+  if (!to) return c.json({ detail: "Choose a submitted syllabus and include a note when returning it." }, 409);
+  const approvedBy = to === "APPROVED" ? user.id : null;
+  const approvedAt = approvedBy ? new Date().toISOString() : null;
+  const [updated, log] = await c.env.DB.batch([
+    c.env.DB.prepare(`
+      UPDATE courses SET status = ?, approved_by_user_id = ?, approved_at = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND status = ? AND faculty_user_id IS ?
+    `).bind(to, approvedBy, approvedAt, body.course, scope.status, scope.faculty_user_id),
+    c.env.DB.prepare(`
+      INSERT INTO approval_workflows (course_id, actor_user_id, from_status, to_status, decision, note)
+      SELECT ?, ?, ?, ?, ?, ? WHERE changes() = 1 RETURNING *
+    `).bind(body.course, user.id, scope.status, to, body.decision, note),
+    c.env.DB.prepare(`
+      INSERT INTO notifications (user_id, title, body, link)
+      SELECT faculty_user_id, ?, ?, ? FROM courses
+      WHERE changes() = 1 AND id = ? AND faculty_user_id IS NOT NULL
+    `).bind(approvedBy ? "Syllabus approved" : "Syllabus returned for changes", note, `/courses/${encodeURIComponent(body.course)}`, body.course),
+  ]);
+  if (!updated.meta.changes) return c.json({ detail: "The syllabus changed. Reload before reviewing." }, 409);
+  const workflow = log.results?.[0];
   await createCourseVersion(c.env.DB, body.course, c.get("user"), `Workflow decision: ${body.decision}`);
   return c.json(workflow, 201);
 });
 
-api.get("/published-curricula/", async (c) => c.json(await new BaseRepository(c.env.DB, "published_curricula", [], ["department_id", "academic_year_id", "scheme_id", "is_public", "year_of_study"]).list(Object.fromEntries(new URL(c.req.url).searchParams))));
+api.get("/published-curricula/", requireRole("HOD", "ADMIN"), async (c) => {
+  const user = c.get("user");
+  if (user.role === "HOD" && !user.department_id) return c.json([]);
+  const department = user.role === "HOD" ? user.department_id : c.req.query("department_id");
+  const rows = await c.env.DB.prepare(`
+    SELECT id, department_id, academic_year_id, scheme_id, template_id, pdf_url, print_url,
+           version_label, render_metrics, year_of_study, hod_approved_at, hod_approved_by, created_at
+    FROM published_curricula
+    WHERE (? IS NULL OR department_id = ?) ORDER BY created_at DESC
+  `).bind(department ?? null, department ?? null).all();
+  return c.json(rows.results);
+});
 
 api.get("/published-curricula/archive/", requireRole('HOD', 'ADMIN'), async (c) => {
   const user = c.get('user');
@@ -1520,7 +1598,7 @@ api.get("/published-curricula/archive/", requireRole('HOD', 'ADMIN'), async (c) 
       pc.year_of_study,
       pc.is_public,
       pc.hod_approved_at,
-      pc.hod_approved_by_user_id,
+      pc.hod_approved_by,
       pc.created_at,
       pc.updated_at,
       ay.name as academic_year_name,
@@ -1536,9 +1614,9 @@ api.get("/published-curricula/archive/", requireRole('HOD', 'ADMIN'), async (c) 
   const clauses: string[] = [];
   const params: any[] = [];
   
-  if (user.role === 'HOD' && user.department_id) {
+  if (user.role === 'HOD') {
     clauses.push('pc.department_id = ?');
-    params.push(user.department_id);
+    params.push(user.department_id ?? "");
   }
   if (schemeId) {
     clauses.push('pc.scheme_id = ?');
@@ -1558,8 +1636,56 @@ api.get("/published-curricula/archive/", requireRole('HOD', 'ADMIN'), async (c) 
   return c.json(rows.results ?? []);
 });
 
+api.get("/published-curricula/:id/booklet/", async (c) => {
+  const record = await c.env.DB.prepare(`
+    SELECT booklet_snapshot FROM published_curricula
+    WHERE id = ? AND is_public = 1 AND hod_approved_at IS NOT NULL
+  `).bind(c.req.param("id")).first<{ booklet_snapshot: string | null }>();
+  if (!record?.booklet_snapshot) return c.json({ detail: "Published booklet not found." }, 404);
+  return c.json(JSON.parse(record.booklet_snapshot));
+});
+
+api.get("/published-curricula/:id/status/", requireRole("HOD", "ADMIN"), async (c) => {
+  const record = await c.env.DB.prepare(`
+    SELECT id, department_id, pdf_url, print_url, render_metrics
+    FROM published_curricula WHERE id = ?
+  `).bind(c.req.param("id")).first<{ department_id: string }>();
+  if (!record || !isDepartmentAdmin(c.get("user"), record.department_id)) {
+    return c.json({ detail: "Release not found." }, 404);
+  }
+  return c.json(record);
+});
+
+api.post("/published-curricula/:id/retry-render/", requireRole("HOD", "ADMIN"), async (c) => {
+  const id = c.req.param("id");
+  if (!id) return c.json({ detail: "Release not found." }, 404);
+  const record = await c.env.DB.prepare(`
+    SELECT department_id, academic_year_id, scheme_id, version_label, year_of_study
+    FROM published_curricula WHERE id = ? AND booklet_snapshot IS NOT NULL
+  `).bind(id).first<{
+    department_id: string;
+    academic_year_id: string;
+    scheme_id: string | null;
+    version_label: string;
+    year_of_study: string;
+  }>();
+  if (!record || !isDepartmentAdmin(c.get("user"), record.department_id)) return c.json({ detail: "Release not found." }, 404);
+  const updated = await c.env.DB.prepare(`
+    UPDATE published_curricula SET render_metrics = json_patch(render_metrics, '{"status":"queued","error":null}')
+    WHERE id = ? AND json_extract(render_metrics, '$.status') = 'failed'
+  `).bind(id).run();
+  if (!updated.meta.changes) return c.json({ detail: "Only a failed render can be retried." }, 409);
+  c.executionCtx.waitUntil(generatePdfTask(c.env, id, record.department_id, record.academic_year_id, record.version_label, record.year_of_study, record.scheme_id ?? undefined));
+  return c.json({ id, status: "queued" }, 202);
+});
+
 api.get("/published-curricula/:id/download/", async (c) => {
   const id = c.req.param("id");
+  const record = await c.env.DB.prepare(`
+    SELECT print_url, booklet_snapshot IS NOT NULL AS has_snapshot FROM published_curricula
+    WHERE id = ? AND is_public = 1 AND hod_approved_at IS NOT NULL
+  `).bind(id).first<{ print_url: string; has_snapshot: number }>();
+  if (!record) return c.text("PDF not found", 404);
   const cache = (caches as any).default;
   const cacheKey = new Request(c.req.url, { method: "GET" });
 
@@ -1571,18 +1697,7 @@ api.get("/published-curricula/:id/download/", async (c) => {
   const key = `published/${id}.pdf`;
   let pdfResponse: Response | null = null;
   
-  if (c.env.BUCKET) {
-    const object = await c.env.BUCKET.get(key);
-    if (object) {
-      const headers = new Headers();
-      object.writeHttpMetadata(headers);
-      headers.set("etag", object.httpEtag);
-      headers.set("Content-Type", "application/pdf");
-      headers.set("Cache-Control", "public, max-age=3600");
-      headers.set("Content-Disposition", `attachment; filename="curriculum-${id.replace(/[^A-Za-z0-9_-]/g, "")}.pdf"`);
-      pdfResponse = new Response(object.body, { headers });
-    }
-  } else if (c.env.FILES_KV) {
+  if (c.env.FILES_KV) {
     const data = await c.env.FILES_KV.get(key, "arrayBuffer");
     if (data) {
       pdfResponse = new Response(data, {
@@ -1602,109 +1717,158 @@ api.get("/published-curricula/:id/download/", async (c) => {
     return pdfResponse;
   }
 
-  // Fallback to print_url if R2/KV object not generated yet
-  const record = await c.env.DB.prepare("SELECT print_url FROM published_curricula WHERE id = ?").bind(id).first<any>();
-  if (record?.print_url) {
-    return c.redirect(record.print_url);
+  // Fall back to the print view if no PDF is stored in KV.
+  if (record.has_snapshot && record.print_url) {
+    return c.redirect(new URL(record.print_url, c.env.FRONTEND_URL ?? "http://localhost:3000").toString());
   }
   
   return c.text("PDF not found", 404);
 });
 
 api.post("/published-curricula/publish/", async (c) => {
-  const publisher = c.get("user") as AuthUser;
-  if (!isAcademicAdmin(publisher)) return c.json({ detail: "Permission denied." }, 403);
-  const body = await readJsonBody<any>(c);
-  if (!body) return c.json({ detail: "Invalid request body." }, 400);
-  if (!isDepartmentAdmin(publisher, body.department)) {
-    return c.json({ detail: "Permission denied." }, 403);
+  const publisher = c.get("user");
+  const body = await readJsonBody<{
+    department: string;
+    academic_year: string;
+    scheme_id?: string;
+    template?: string;
+    year_of_study: YearOfStudy;
+    version_label: string;
+  }>(c);
+  if (!body || typeof body.department !== "string" || typeof body.academic_year !== "string" ||
+      (body.template !== undefined && typeof body.template !== "string") || typeof body.version_label !== "string" ||
+      !Object.hasOwn(PAIR_SEMESTERS, body.year_of_study) ||
+      (body.scheme_id !== undefined && typeof body.scheme_id !== "string")) {
+    return c.json({ detail: "Select a program, academic session, study year, and revision." }, 400);
   }
-  
-  const YEAR_SEM_MAP: Record<string, number[]> = {
-    FE: [1, 2], SE: [3, 4], TE: [5, 6], BE: [7, 8]
-  };
-  if (!body.year_of_study || !YEAR_SEM_MAP[body.year_of_study]) {
-    return c.json({ detail: "Invalid or missing year_of_study" }, 400);
-  }
-  const sems = YEAR_SEM_MAP[body.year_of_study];
+  if (!isDepartmentAdmin(publisher, body.department)) return c.json({ detail: "Permission denied." }, 403);
 
-  const template = await c.env.DB.prepare("SELECT * FROM curriculum_templates WHERE id = ?").bind(body.template).first<any>();
-  if (!template) return c.json({ detail: "Template not found." }, 404);
-  // Legacy templates may be shared across departments; only scope when the
-  // template itself belongs to one.
-  if (template.department_id != null && !isDepartmentAdmin(publisher, template.department_id)) {
-    return c.json({ detail: "Permission denied." }, 403);
+  const db = c.env.DB;
+  const label = body.version_label.trim();
+  if (!label || label.length > 80) return c.json({ detail: "Enter a revision label of 1 to 80 characters." }, 400);
+  const academicYear = await db.prepare("SELECT id, name, starts_on FROM academic_years WHERE id = ?")
+    .bind(body.academic_year).first<{ id: string; name: string; starts_on: string }>();
+  if (!academicYear) return c.json({ detail: "Academic session not found." }, 404);
+  const scheme = body.scheme_id ? await SchemesRepository.get(db, body.scheme_id) : null;
+  if (body.scheme_id && !scheme) return c.json({ detail: "Scheme not found." }, 404);
+  if (scheme && String(scheme.department_id) !== String(body.department)) {
+    return c.json({ detail: "The scheme does not belong to the selected program." }, 400);
   }
-
-  if (body.scheme_id) {
-    const scheme = await SchemesRepository.get(c.env.DB, body.scheme_id);
-    if (!scheme) return c.json({ detail: "Scheme not found." }, 404);
-    if (!isDepartmentAdmin(publisher, scheme.department_id)) {
-      return c.json({ detail: "Permission denied." }, 403);
+  if (scheme) {
+    const [semester] = PAIR_SEMESTERS[body.year_of_study];
+    const blocking = await catalogWorkBlocker(db, scheme.id, semester);
+    if (blocking) return c.json({ detail: blocking }, 409);
+    const entry = await db.prepare(`
+      SELECT ay.starts_on FROM cohort_schemes cs JOIN cohorts b ON b.id = cs.cohort_id
+      JOIN academic_years ay ON ay.id = b.entering_academic_year_id WHERE cs.scheme_id = ?
+    `).bind(scheme.id).first<{ starts_on: string }>();
+    if (entry) {
+      const expectedStart = Number(entry.starts_on.slice(0, 4)) + (semester - 1) / 2;
+      if (Number(academicYear.starts_on.slice(0, 4)) !== expectedStart) {
+        return c.json({ detail: `Choose academic session ${expectedStart}-${String(expectedStart + 1).slice(-2)} for this batch and study year.` }, 409);
+      }
     }
-    const count = await c.env.DB.prepare(
-      "SELECT count(*) AS n FROM courses c JOIN semesters s ON s.id = c.semester_id WHERE s.scheme_id = ? AND s.number IN (?,?) AND c.status IN ('APPROVED','PUBLISHED')"
-    ).bind(body.scheme_id, sems[0], sems[1]).first<any>();
-
-    const printUrl = `/print/final?department=${encodeURIComponent(body.department)}&scheme_id=${encodeURIComponent(body.scheme_id)}&year_of_study=${encodeURIComponent(body.year_of_study)}&version=${encodeURIComponent(body.version_label ?? "v1")}`;
-
-    const published = await c.env.DB.prepare(`
-      INSERT INTO published_curricula (department_id, academic_year_id, scheme_id, template_id, published_by_user_id, print_url, pdf_url, version_label, template_snapshot, render_metrics, year_of_study)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
-    `).bind(
-      body.department,
-      body.academic_year || null,
-      body.scheme_id,
-      body.template,
-      c.get("user").id,
-      printUrl,
-      "",
-      body.version_label ?? "v1",
-      JSON.stringify({ css: template.css, html_template: template.html_template, name: template.name }),
-      JSON.stringify({ status: "queued", course_count: count?.n ?? 0, export: "pdf-render" }),
-      body.year_of_study
-    ).first<any>();
-
-    await c.env.DB.prepare(
-      "UPDATE courses SET status = 'PUBLISHED' WHERE id IN (SELECT c.id FROM courses c JOIN semesters s ON s.id = c.semester_id WHERE s.scheme_id = ? AND s.number IN (?,?) AND c.status IN ('APPROVED','PUBLISHED'))"
-    ).bind(body.scheme_id, sems[0], sems[1]).run();
-
-    await c.env.DB.prepare("UPDATE curriculum_templates SET is_locked = 1 WHERE id = ?").bind(body.template).run();
-
-    c.executionCtx.waitUntil(
-      generatePdfTask(c.env, published.id, body.department, body.academic_year ?? "", body.version_label ?? "v1", body.year_of_study, body.scheme_id)
-    );
-
-    return c.json(published, 202);
+  }
+  const templateId = body.template || `standard-booklet-${body.department}`;
+  if (!body.template) {
+    await db.prepare(`
+      INSERT INTO curriculum_templates (id, department_id, name, html_template, css)
+      VALUES (?, ?, 'Standard curriculum booklet', '', '') ON CONFLICT(id) DO NOTHING
+    `).bind(templateId, body.department).run();
+  }
+  const template = await db.prepare("SELECT department_id, name, html_template, css FROM curriculum_templates WHERE id = ?")
+    .bind(templateId).first<{ department_id: string | null; name: string; html_template: string; css: string }>();
+  if (!template) return c.json({ detail: "Template not found." }, 404);
+  if (template.department_id != null && String(template.department_id) !== body.department) {
+    return c.json({ detail: "Select a template for this program." }, 400);
   }
 
-  const count = await c.env.DB.prepare("SELECT count(*) AS n FROM courses c JOIN semesters s ON s.id = c.semester_id WHERE s.department_id = ? AND s.academic_year_id = ? AND s.number IN (?,?) AND c.status IN ('APPROVED','PUBLISHED')").bind(body.department, body.academic_year, sems[0], sems[1]).first<any>();
-  const printUrl = `/print/final?department=${encodeURIComponent(body.department)}&academic_year=${encodeURIComponent(body.academic_year)}&year_of_study=${encodeURIComponent(body.year_of_study)}&version=${encodeURIComponent(body.version_label ?? "v1")}`;
-  
-  const published = await c.env.DB.prepare(`
-    INSERT INTO published_curricula (department_id, academic_year_id, template_id, published_by_user_id, print_url, pdf_url, version_label, template_snapshot, render_metrics, year_of_study)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
-  `).bind(
-    body.department,
-    body.academic_year,
-    body.template,
-    c.get("user").id,
-    printUrl,
-    "",
-    body.version_label ?? "v1",
-    JSON.stringify({ css: template.css, html_template: template.html_template, name: template.name }),
-    JSON.stringify({ status: "queued", course_count: count?.n ?? 0, export: "pdf-render" }),
-    body.year_of_study
-  ).first<any>();
+  let booklet;
+  try {
+    booklet = await collectBooklet(db, {
+      departmentId: body.department,
+      schemeId: scheme?.id,
+      academicYearId: academicYear.id,
+      yearOfStudy: body.year_of_study,
+    });
+  } catch (error) {
+    if (error instanceof BookletNotReady) {
+      return c.json({ detail: error.message, blocking_courses: error.blockingCourses }, 409);
+    }
+    throw error;
+  }
+  if (scheme && await getCatalogSchemeAccess(db, scheme.id)) {
+    const missing = await db.prepare(`
+      SELECT value AS id FROM json_each(?) WHERE NOT EXISTS (
+        SELECT 1 FROM catalog_release_items i JOIN catalog_releases r ON r.id = i.release_id
+        WHERE i.course_id = value AND i.scheme_id = ?
+          AND r.version = (SELECT MAX(v.version) FROM catalog_releases v WHERE v.cohort_id = r.cohort_id)
+      ) LIMIT 1
+    `).bind(JSON.stringify(booklet.courseIds), scheme.id).first();
+    if (missing) return c.json({ detail: "Release every subject in the current catalog before finishing the year." }, 409);
+  }
 
-  await c.env.DB.prepare("UPDATE courses SET status = 'PUBLISHED' WHERE id IN (SELECT c.id FROM courses c JOIN semesters s ON s.id = c.semester_id WHERE s.department_id = ? AND s.academic_year_id = ? AND s.number IN (?,?) AND c.status IN ('APPROVED','PUBLISHED'))").bind(body.department, body.academic_year, sems[0], sems[1]).run();
-  await c.env.DB.prepare("UPDATE curriculum_templates SET is_locked = 1 WHERE id = ?").bind(body.template).run();
+  const id = crypto.randomUUID();
+  const approvedAt = new Date().toISOString();
+  const printUrl = `/print/final?release_id=${encodeURIComponent(id)}`;
+  const renderMetrics = JSON.stringify({ status: "queued", course_count: booklet.courseIds.length });
+  const snapshot = JSON.stringify({
+    ...booklet.data,
+    scheme: scheme ? { id: scheme.id, entering_year: scheme.entering_year, scheme_year_code: scheme.scheme_year_code } : null,
+    academic_year_name: academicYear.name,
+    revision_label: label,
+    approved_at: approvedAt,
+    approved_by: [publisher.first_name, publisher.last_name].filter(Boolean).join(" ") || publisher.role,
+  });
+  const [firstSemester, secondSemester] = PAIR_SEMESTERS[body.year_of_study];
+  const matchingSemesters = scheme ? "s.scheme_id = ?" : "s.scheme_id IS NULL AND s.academic_year_id = ?";
 
-  c.executionCtx.waitUntil(
-    generatePdfTask(c.env, published.id, body.department, body.academic_year, body.version_label ?? "v1", body.year_of_study)
-  );
+  try {
+    const [inserted] = await db.batch([
+      db.prepare(`
+        INSERT INTO published_curricula (
+          id, department_id, academic_year_id, scheme_id, template_id, published_by_user_id,
+          print_url, version_label, template_snapshot, render_metrics, year_of_study,
+          hod_approved_at, hod_approved_by, booklet_snapshot
+        )
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE (
+          SELECT count(*) FROM json_each(?) j JOIN courses c ON c.id = json_extract(j.value, '$.id')
+          WHERE c.updated_at = json_extract(j.value, '$.updated_at') AND c.status IN ('APPROVED', 'PUBLISHED')
+        ) = ? AND (
+          SELECT count(*) FROM courses c JOIN semesters s ON s.id = c.semester_id
+          WHERE s.department_id = ? AND ${matchingSemesters} AND s.number IN (?, ?)
+        ) = ?
+      `).bind(
+        id, body.department, academicYear.id, scheme?.id ?? null, templateId, publisher.id,
+        printUrl, label, JSON.stringify(template), renderMetrics, body.year_of_study, approvedAt,
+        publisher.id, snapshot, booklet.draftFingerprint, booklet.courseIds.length,
+        body.department, scheme?.id ?? academicYear.id, firstSemester, secondSemester, booklet.courseIds.length,
+      ),
+      db.prepare(`
+        UPDATE courses SET status = 'PUBLISHED'
+        WHERE id IN (SELECT value FROM json_each(?))
+          AND EXISTS (SELECT 1 FROM published_curricula WHERE id = ?)
+      `).bind(JSON.stringify(booklet.courseIds), id),
+      db.prepare(`
+        UPDATE curriculum_templates SET is_locked = 1
+        WHERE id = ? AND EXISTS (SELECT 1 FROM published_curricula WHERE id = ?)
+      `).bind(templateId, id),
+    ]);
+    if (!inserted.meta.changes) return c.json({ detail: "The curriculum changed during compilation. Try again." }, 409);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("UNIQUE constraint")) {
+      return c.json({ detail: "A booklet already uses this revision label for the selected year." }, 409);
+    }
+    throw error;
+  }
 
-  return c.json(published, 202);
+  c.executionCtx.waitUntil(generatePdfTask(c.env, id, body.department, academicYear.id, label, body.year_of_study, scheme?.id));
+  return c.json({
+    id, department_id: body.department, academic_year_id: academicYear.id, scheme_id: scheme?.id ?? null,
+    template_id: templateId, print_url: printUrl, pdf_url: "", render_metrics: renderMetrics,
+    version_label: label, year_of_study: body.year_of_study, hod_approved_at: approvedAt, created_at: approvedAt,
+  }, 202);
 });
 
 api.post('/published-curricula/:id/hod-approve/', requireRole('HOD', 'ADMIN'), async (c) => {
@@ -1723,8 +1887,9 @@ api.post('/published-curricula/:id/hod-approve/', requireRole('HOD', 'ADMIN'), a
     return c.json({ detail: 'Permission denied.' }, 403);
   }
   
+  if (curriculum.hod_approved_at) return c.json({ status: 'approved' });
   await c.env.DB.prepare(
-    'UPDATE published_curricula SET hod_approved_at = ?, hod_approved_by = ? WHERE id = ?'
+    'UPDATE published_curricula SET hod_approved_at = ?, hod_approved_by = ? WHERE id = ? AND hod_approved_at IS NULL'
   ).bind(new Date().toISOString(), user.id, id).run();
   
   return c.json({ status: 'approved' });
@@ -1914,21 +2079,24 @@ async function updateCourse(c: any) {
   const id = c.req.param("id");
   const access = await requireCourseEdit(c, id);
   if (access.response) return access.response;
+  const blocking = await catalogWorkBlocker(c.env.DB, access.scope.scheme_id, access.scope.semester_number, id);
+  if (blocking) return c.json({ detail: blocking }, 409);
   const raw = await readJsonBody<any>(c);
   if (!raw) return c.json({ detail: "Invalid request body." }, 400);
-  const body = sanitizeCoursePayload(raw, c.get("user"));
-  const course = await new CoursesRepository(c.env.DB).update(id, body);
+  const body = sanitizeCoursePayload(raw, c.get("user"), access.scope);
+  if (!await syncCourse(c.env.DB, access.scope, body)) {
+    return c.json({ detail: "This syllabus changed. Reload before continuing." }, 409);
+  }
   // Build the version snapshot from the detail we return, avoiding a second
   // full course re-read per update.
-  const detail = await new CoursesRepository(c.env.DB).detail(course.id);
-  await createCourseVersion(c.env.DB, course.id, c.get("user"), body.change_summary ?? "Course updated", detail);
+  const detail = await new CoursesRepository(c.env.DB).detail(id);
+  await createCourseVersion(c.env.DB, id, c.get("user"), body.change_summary ?? "Course updated", detail);
   return c.json(detail);
 }
 
-// Fields only an administrator may change. Faculty and HOD edits go through the
-// dedicated approval/assignment endpoints, so stripping them here prevents
-// self-approval, status forgery and reassignment via a course payload.
-const PRIVILEGED_COURSE_FIELDS = [
+// Status and ownership change through the dedicated workflow endpoints.
+const WORKFLOW_FIELDS = [
+  "semester_id", "semester",
   "status",
   "faculty_user_id",
   "approved_by_user_id",
@@ -1940,10 +2108,18 @@ const PRIVILEGED_COURSE_FIELDS = [
   "review_link_generated_at",
 ];
 
-function sanitizeCoursePayload(body: Record<string, any>, user: AuthUser): Record<string, any> {
+const CATALOG_FIELDS = [
+  "code", "title", "course_type", "code_is_custom", "vertical", "sub_vertical", "total_credits",
+  "lecture_hours", "tutorial_hours", "practical_hours", "self_learning_hours",
+  "lecture_credits", "tutorial_credits", "practical_credits", "credits",
+  "internal_marks", "external_marks", "duration_hours", "passing_marks",
+];
+
+function sanitizeCoursePayload(body: Record<string, any>, user: AuthUser, scope: CourseScope): Record<string, any> {
   const clean = { ...body };
-  if (user.is_superuser !== 1 && user.role !== "ADMIN") {
-    for (const field of PRIVILEGED_COURSE_FIELDS) delete clean[field];
+  for (const field of WORKFLOW_FIELDS) delete clean[field];
+  if (scope.scheme_id || !isAcademicAdmin(user)) {
+    for (const field of CATALOG_FIELDS) delete clean[field];
   }
   return clean;
 }
@@ -1955,10 +2131,35 @@ function isDepartmentAdmin(user: AuthUser, departmentId: string | number | null 
     && String(user.department_id) === String(departmentId);
 }
 
-async function syncCourse(db: D1Database, courseId: string, data: any) {
-  await new CoursesRepository(db).update(courseId, data);
+async function canAuthorScheme(db: D1Database, user: AuthUser, schemeId: string, departmentId: string) {
+  if (user.role === "ADMIN" || user.is_superuser === 1) return true;
+  if (user.role !== "HOD") return false;
+  const catalog = await getCatalogSchemeAccess(db, schemeId);
+  return catalog ? catalog.lead_user_id === user.id : isDepartmentAdmin(user, departmentId);
+}
 
-  const statements: D1PreparedStatement[] = [];
+async function catalogWorkBlocker(db: D1Database, schemeId: string | null, semester: number, courseId?: string) {
+  if (!schemeId) return null;
+  const catalog = await getCatalogSchemeAccess(db, schemeId);
+  if (!catalog) return null;
+  if (!catalog.release_version) return "Release the batch's subject catalog first.";
+  if (semester > 2 && catalog.acknowledged_version !== catalog.release_version) {
+    return "The department HOD must acknowledge the latest subject catalog before work can continue.";
+  }
+  if (courseId && !await isCourseInLatestCatalog(db, schemeId, courseId)) {
+    return "This subject is not in the latest released catalog.";
+  }
+  return null;
+}
+
+async function syncCourse(db: D1Database, scope: CourseScope, data: any): Promise<boolean> {
+  const courseId = scope.id;
+  // D1 batches are transactional. Roll back the child writes if another request
+  // has saved, reassigned, or submitted the syllabus since its scope was loaded.
+  const statements: D1PreparedStatement[] = [
+    new CoursesRepository(db).prepareDraftUpdate(courseId, data, scope),
+    db.prepare("SELECT CASE WHEN changes() = 1 THEN 1 ELSE json('stale syllabus') END"),
+  ];
 
   const collectSyncStatements = async (
     table: string,
@@ -1969,13 +2170,17 @@ async function syncCourse(db: D1Database, courseId: string, data: any) {
     mapItem = (item: any, _i: number) => item
   ) => {
     if (!items) return;
-    const existing = await db.prepare(`SELECT id FROM ${table} WHERE ${parentColumn} = ?`).bind(parentId).all<any>();
+    const naturalKey = table === "course_outcomes" ? "code" : table === "experiments" ? "number" : null;
+    const existing = await db.prepare(`
+      SELECT id, ${naturalKey ?? "NULL"} AS natural_key FROM ${table} WHERE ${parentColumn} = ?
+    `).bind(parentId).all<{ id: string; natural_key: string | number | null }>();
     const existingIds = new Set((existing.results ?? []).map((r) => String(r.id)));
+    const idsByKey = new Map(existing.results.filter((row) => row.natural_key != null).map((row) => [String(row.natural_key), row.id]));
     const seen = new Set<string>();
 
     for (let i = 0; i < items.length; i++) {
       const item = mapItem({ ...items[i] }, i);
-      item.id = item.id || crypto.randomUUID();
+      item.id = item.id || (naturalKey && idsByKey.get(String(item[naturalKey]))) || crypto.randomUUID();
       seen.add(String(item.id));
 
       const columns = [parentColumn, ...fields].filter((field) => field === parentColumn || item[field] !== undefined);
@@ -2013,8 +2218,9 @@ async function syncCourse(db: D1Database, courseId: string, data: any) {
     const items = data.modules;
     const fields = ["number", "title", "contact_hours", "content", "references"];
 
-    const existing = await db.prepare(`SELECT id FROM ${table} WHERE ${parentColumn} = ?`).bind(parentId).all<any>();
+    const existing = await db.prepare(`SELECT id, number FROM ${table} WHERE ${parentColumn} = ?`).bind(parentId).all<{ id: string; number: number }>();
     const existingIds = new Set((existing.results ?? []).map((r) => String(r.id)));
+    const idsByNumber = new Map(existing.results.map((row) => [Number(row.number), row.id]));
     const seen = new Set<string>();
     // Module rows must be queued before their topic rows, so topic work is
     // collected concurrently but appended after the module loop.
@@ -2022,7 +2228,7 @@ async function syncCourse(db: D1Database, courseId: string, data: any) {
 
     for (let i = 0; i < items.length; i++) {
       const item = { ...items[i] };
-      item.id = item.id || crypto.randomUUID();
+      item.id = item.id || idsByNumber.get(Number(item.number)) || crypto.randomUUID();
       seen.add(String(item.id));
 
       const columns = [parentColumn, ...fields].filter((field) => field === parentColumn || item[field] !== undefined);
@@ -2051,8 +2257,12 @@ async function syncCourse(db: D1Database, courseId: string, data: any) {
     }
   }
 
-  if (statements.length > 0) {
+  try {
     await db.batch(statements);
+    return true;
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("malformed JSON")) return false;
+    throw error;
   }
 }
 
@@ -2067,21 +2277,28 @@ async function generatePdfTask(env: Env, publishedId: string, departmentId: stri
     `).bind(JSON.stringify({ status: "processing", started_at: new Date().toISOString() }), publishedId).run();
 
     const frontendUrl = env.FRONTEND_URL ?? "http://localhost:3000";
-    const targetUrl = schemeId
+    const release = await env.DB.prepare("SELECT print_url, booklet_snapshot IS NOT NULL AS has_snapshot FROM published_curricula WHERE id = ?")
+      .bind(publishedId).first<{ print_url: string; has_snapshot: number }>();
+    const targetUrl = release?.has_snapshot
+      ? new URL(release.print_url, frontendUrl).toString()
+      : schemeId
       ? `${frontendUrl}/print/final?department=${encodeURIComponent(departmentId)}&scheme_id=${encodeURIComponent(schemeId)}&year_of_study=${encodeURIComponent(yearOfStudy || "FE")}&version=${encodeURIComponent(versionLabel)}`
       : yearOfStudy 
         ? `${frontendUrl}/print/final?department=${encodeURIComponent(departmentId)}&academic_year=${encodeURIComponent(academicYearId)}&year_of_study=${encodeURIComponent(yearOfStudy)}&version=${encodeURIComponent(versionLabel)}`
         : `${frontendUrl}/print/final?department=${encodeURIComponent(departmentId)}&academic_year=${encodeURIComponent(academicYearId)}&version=${encodeURIComponent(versionLabel)}`;
 
     if (!env.BROWSERLESS_API_TOKEN) {
-      console.log("BROWSERLESS_API_TOKEN is not configured. Defaulting pdf_url to download route which redirects to print view.");
-      const pdfUrl = `/api/published-curricula/${publishedId}/download/`;
+      console.log("BROWSERLESS_API_TOKEN is not configured. The booklet is available in the print view.");
       await env.DB.prepare(`
         UPDATE published_curricula
         SET pdf_url = ?, render_metrics = json_patch(render_metrics, ?)
         WHERE id = ?
-      `).bind(pdfUrl, JSON.stringify({ status: "completed", mode: "ready-for-print", page_count: 63, completed_at: new Date().toISOString() }), publishedId).run();
+      `).bind("", JSON.stringify({ status: "ready_for_print", mode: "browser-print", completed_at: new Date().toISOString() }), publishedId).run();
       return;
+    }
+
+    if (!env.FILES_KV) {
+      throw new Error("FILES_KV is required to store rendered PDFs.");
     }
 
     console.log(`Requesting PDF from Browserless for URL: ${targetUrl}`);
@@ -2137,15 +2354,15 @@ async function generatePdfTask(env: Env, publishedId: string, departmentId: stri
     }
 
     const pdfBuffer = await response.arrayBuffer();
+    if (new TextDecoder().decode(pdfBuffer.slice(0, 5)) !== "%PDF-") {
+      throw new Error("The renderer returned an invalid PDF.");
+    }
+    if (pdfBuffer.byteLength > 25 * 1024 * 1024) {
+      throw new Error("The rendered PDF exceeds the 25 MiB KV value limit.");
+    }
 
     const pdfKey = `published/${publishedId}.pdf`;
-    if (env.BUCKET) {
-      await env.BUCKET.put(pdfKey, pdfBuffer, {
-        httpMetadata: { contentType: "application/pdf" }
-      });
-    } else if (env.FILES_KV) {
-      await env.FILES_KV.put(pdfKey, pdfBuffer);
-    }
+    await env.FILES_KV.put(pdfKey, pdfBuffer);
 
     const pdfUrl = `/api/published-curricula/${publishedId}/download/`;
     await env.DB.prepare(`

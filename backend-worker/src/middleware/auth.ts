@@ -1,5 +1,6 @@
 import type { Context, Next } from "hono";
 import type { AuthUser, Env, Role, Variables } from "../types";
+import { canEditSyllabus } from "../services/courseWorkflow";
 
 const encoder = new TextEncoder();
 
@@ -29,8 +30,7 @@ export async function requireAuth(c: Context<{ Bindings: Env; Variables: Variabl
     path === "/api/auth/token/refresh/" ||
     path === "/api/auth/token/revoke/" ||
     path === "/api/auth/logout/" ||
-    (path.startsWith("/api/published-curricula/") && path.endsWith("/download/")) ||
-    path.includes("/booklet-data")
+    /^\/api\/published-curricula\/[^/]+\/(?:download|booklet)\/$/.test(path)
   ) {
     await next();
     return;
@@ -175,12 +175,16 @@ export type CourseScope = {
   status: string;
   faculty_user_id: string | null;
   department_id: string;
+  semester_number: number;
+  scheme_id: string | null;
+  updated_at: string;
 };
 
 export async function loadCourseScope(db: D1Database, courseId: string): Promise<CourseScope | null> {
   return await db
     .prepare(
-      `SELECT c.id, c.status, c.faculty_user_id, s.department_id
+      `SELECT c.id, c.status, c.faculty_user_id, c.updated_at, s.department_id,
+              s.number AS semester_number, s.scheme_id
        FROM courses c
        JOIN semesters s ON s.id = c.semester_id
        WHERE c.id = ?`
@@ -217,6 +221,9 @@ export async function requireCourseEdit(c: Context<{ Bindings: Env; Variables: V
   if (!scope) return { scope: null, response: c.json({ detail: "Not found." }, 404) };
   if (!canEditCourse(c.get("user"), scope)) {
     return { scope, response: c.json({ detail: "Permission denied." }, 403) };
+  }
+  if (!canEditSyllabus(scope.status)) {
+    return { scope, response: c.json({ detail: "This syllabus is read-only. Return it for changes before editing." }, 409) };
   }
   return { scope, response: null };
 }

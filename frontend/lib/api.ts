@@ -1,4 +1,4 @@
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "https://curriculum-backend.collacou.workers.dev/api";
+import { API_URL } from "./api-base";
 
 export type ApiOptions = RequestInit & { token?: string };
 

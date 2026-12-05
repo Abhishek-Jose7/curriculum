@@ -6,11 +6,11 @@ Production-grade edge-native monorepo for a college engineering department to au
 
 The system is fully edge-native and runs entirely on serverless architectures:
 
-- **Frontend**: Next.js App Router (deployed on Vercel or Cloudflare Pages) which queries the database API.
+- **Frontend**: Next.js App Router on Vercel. It calls the Worker API at `NEXT_PUBLIC_API_URL`.
 - **Backend**: Cloudflare Workers + Hono API framework (deployed on Cloudflare Workers) which handles authentication, curriculum details, review workflows, and version snapshots.
 - **Database**: Cloudflare D1 (relational SQLite database hosted natively on Cloudflare's edge).
-- **Object Storage**: Cloudflare R2 bucket storing fonts, media assets, and compiled PDF handbook artifacts.
-- **Queue**: Cloudflare Queues for asynchronous browser-based PDF compilation using Headless Chromium rendering (`@cloudflare/puppeteer`).
+- **File storage**: Workers KV (`FILES_KV`) stores compiled PDFs and the Worker's font cache. The Next.js print view also has fonts under `frontend/public/fonts`.
+- **PDF rendering**: The Worker starts an asynchronous Browserless render when `BROWSERLESS_API_TOKEN` is set. Otherwise it serves the browser print view.
 
 ---
 
@@ -52,8 +52,8 @@ This starts the local Cloudflare Worker development server (typically on `http:/
 To run migrations and seed data locally:
 
 ```bash
-# Apply schema to local dev database
-npx wrangler d1 execute curriculum-db --local --file=./schema.sql
+# Apply numbered migrations to the local database
+npx wrangler d1 migrations apply curriculum-db --local
 
 # Seed local dev database
 npx wrangler d1 execute curriculum-db --local --file=./seed.sql
@@ -94,18 +94,14 @@ Open `http://localhost:3000` in your browser.
    ```
    Take the `database_id` returned and update the `d1_databases` block in `backend-worker/wrangler.json`.
 
-3. Initialize the D1 schema and seed data on the remote production database:
+3. Apply the numbered D1 migrations from `backend-worker/`:
    ```bash
-   # Create tables
-   npx wrangler d1 execute curriculum-db --remote --file=./schema.sql --yes
-
-   # Seed initial datasets
-   npx wrangler d1 execute curriculum-db --remote --file=./seed.sql --yes
+   npx wrangler d1 migrations apply curriculum-db --remote
    ```
 
-4. Create the R2 bucket for file storage:
+4. For a new Cloudflare account, create a Workers KV namespace and set its ID on the `FILES_KV` binding in `backend-worker/wrangler.json`:
    ```bash
-   npx wrangler r2 bucket create curriculum-files
+   npx wrangler kv namespace create FILES_KV
    ```
 
 5. Deploy the Worker API:
@@ -114,7 +110,8 @@ Open `http://localhost:3000` in your browser.
    npx wrangler deploy
    ```
 
-Note the deployed worker endpoint (e.g., `https://curriculum-backend.<your-subdomain>.workers.dev`).
+The project Worker URL is `https://crce-curr.crce.workers.dev`. Use the URL Wrangler prints for your deployment.
+The project uses the default Wrangler environment. A separate named environment requires its own D1 and KV bindings.
 
 ---
 

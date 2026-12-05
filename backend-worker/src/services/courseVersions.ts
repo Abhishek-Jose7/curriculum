@@ -8,15 +8,17 @@ export async function createCourseVersion(
   changeSummary: string,
   snapshot?: unknown
 ) {
-  const latest = await db.prepare("SELECT id, version_number FROM course_versions WHERE course_id = ? ORDER BY version_number DESC LIMIT 1").bind(courseId).first<{ id: string; version_number: number }>();
   // Callers that just loaded the course pass their detail here, saving a full
   // second read of the course and all of its children on every save.
   const courseSnapshot = snapshot ?? await new CoursesRepository(db).detail(courseId);
   const row = await db.prepare(`
+    WITH latest AS (
+      SELECT id, version_number FROM course_versions WHERE course_id = ? ORDER BY version_number DESC LIMIT 1
+    )
     INSERT INTO course_versions (course_id, version_number, edited_by_user_id, previous_version_id, snapshot, change_summary)
-    VALUES (?, ?, ?, ?, ?, ?)
+    VALUES (?, COALESCE((SELECT version_number FROM latest), 0) + 1, ?, (SELECT id FROM latest), ?, ?)
     RETURNING *
-  `).bind(courseId, (latest?.version_number ?? 0) + 1, user?.id ?? null, latest?.id ?? null, JSON.stringify(courseSnapshot), changeSummary).first();
+  `).bind(courseId, courseId, user?.id ?? null, JSON.stringify(courseSnapshot), changeSummary).first();
   return row;
 }
 

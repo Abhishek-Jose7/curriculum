@@ -93,7 +93,10 @@ export function CurriculumEditor({ courseId }: { courseId: string }) {
   const [version, setVersion] = useState(1);
   const [isExpanded, setIsExpanded] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [workflowNote, setWorkflowNote] = useState<string | null>(null);
   const [submitStatus, setSubmitStatus] = useState<{ type: "success" | "error"; message: string } | null>(null);
+  const { user } = useAuth();
 
   // Start syllabus interstitial state
   const [previousMatches, setPreviousMatches] = useState<any[]>([]);
@@ -106,9 +109,13 @@ export function CurriculumEditor({ courseId }: { courseId: string }) {
   }, [active]);
 
   useEffect(() => {
+    setLoadError(null);
     apiFetch<CourseDraft>(`/courses/${courseId}/`)
       .then((c) => {
         setCourse(c);
+        void apiFetch<Array<{ note?: string }>>(`/approval-workflows/?course_id=${courseId}`)
+          .then((workflows) => setWorkflowNote(workflows.find((workflow) => workflow.note?.trim())?.note?.trim() ?? null))
+          .catch(() => {});
         if (
           c &&
           c.status === "DRAFT" &&
@@ -125,7 +132,7 @@ export function CurriculumEditor({ courseId }: { courseId: string }) {
             .catch(() => {});
         }
       })
-      .catch(console.error);
+      .catch((err) => setLoadError(err instanceof Error ? err.message : "Failed to load course syllabus."));
   }, [courseId]);
 
   const handleCopyPrevious = async (matchCourseId: string) => {
@@ -147,61 +154,9 @@ export function CurriculumEditor({ courseId }: { courseId: string }) {
   const save = useCallback(async (dataToSave: CourseDraft | null) => {
     if (!dataToSave || !dataToSave.id) return;
     try {
-      const res = await apiFetch<{ status: string; course: CourseDraft }>(`/courses/${dataToSave.id}/autosave/`, {
+      await apiFetch<{ status: string; course: CourseDraft }>(`/courses/${dataToSave.id}/autosave/`, {
         method: "POST",
         body: JSON.stringify(dataToSave),
-      });
-      
-      setCourse((current) => {
-        if (!current) return res.course;
-        // Merge saved IDs from res.course into current state to prevent overwriting newer items/inputs
-        const merged = { ...current };
-        merged.outcomes = current.outcomes.map((co, idx) => {
-          const savedCo = res.course.outcomes[idx];
-          if (savedCo && co.code === savedCo.code && !co.id && savedCo.id) {
-            return { ...co, id: savedCo.id };
-          }
-          return co;
-        });
-        merged.modules = current.modules.map((mod, idx) => {
-          const savedMod = res.course.modules[idx];
-          if (savedMod && mod.number === savedMod.number && !mod.id && savedMod.id) {
-            const mergedMod = { ...mod, id: savedMod.id };
-            if (mod.topics && savedMod.topics) {
-              mergedMod.topics = mod.topics.map((top, tIdx) => {
-                const savedTop = savedMod.topics?.[tIdx];
-                if (savedTop && top.title === savedTop.title && !top.id && savedTop.id) {
-                  return { ...top, id: savedTop.id };
-                }
-                return top;
-              });
-            }
-            return mergedMod;
-          }
-          return mod;
-        });
-        merged.experiments = current.experiments.map((exp, idx) => {
-          const savedExp = res.course.experiments[idx];
-          if (savedExp && exp.number === savedExp.number && !exp.id && savedExp.id) {
-            return { ...exp, id: savedExp.id };
-          }
-          return exp;
-        });
-        merged.assessments = current.assessments.map((ass, idx) => {
-          const savedAss = res.course.assessments[idx];
-          if (savedAss && ass.component === savedAss.component && !ass.id && savedAss.id) {
-            return { ...ass, id: savedAss.id };
-          }
-          return ass;
-        });
-        merged.reference_books = (current.reference_books || []).map((ref, idx) => {
-          const savedRef = res.course.reference_books?.[idx];
-          if (savedRef && ref.title === savedRef.title && !ref.id && savedRef.id) {
-            return { ...ref, id: savedRef.id };
-          }
-          return ref;
-        });
-        return merged;
       });
       setVersion((current) => current + 1);
     } catch (err) {
@@ -210,14 +165,33 @@ export function CurriculumEditor({ courseId }: { courseId: string }) {
     }
   }, []);
   
-  const autosaveState = useAutosave(course, save, 1500);
+  const isEditableStatus = course?.status === "DRAFT" || course?.status === "CHANGES_REQUESTED";
+  const isTeacher = user?.role === "FACULTY";
+  const isReadOnly = !isEditableStatus || !user;
+  const catalogReadOnly = isReadOnly || isTeacher;
+  const autosave = useAutosave(course, save, 1500, Boolean(isEditableStatus && user));
   const validation = useMemo(() => course ? validateCourse(course) : { missing: [] }, [course]);
+
+  const handleSaveDraft = async () => {
+    if (!course) return;
+    setSubmitStatus(null);
+    try {
+      await autosave.saveNow(course);
+    } catch (err) {
+      setSubmitStatus({ type: "error", message: "Failed to save draft: " + (err instanceof Error ? err.message : "Unknown error") });
+    }
+  };
 
   const handleSubmitForReview = async () => {
     if (!course) return;
     setSubmitting(true);
     setSubmitStatus(null);
     try {
+      try {
+        await autosave.saveNow(course);
+      } catch (err) {
+        throw new Error("Could not save the latest draft before submission: " + (err instanceof Error ? err.message : "Unknown error"));
+      }
       const updated = await apiFetch<CourseDraft>(`/courses/${course.id}/submit/`, {
         method: "POST"
       });
@@ -229,12 +203,23 @@ export function CurriculumEditor({ courseId }: { courseId: string }) {
     } catch (err: any) {
       setSubmitStatus({
         type: "error",
-        message: "Failed to submit for review: " + err.message
+        message: err instanceof Error ? err.message : "Failed to submit for review."
       });
     } finally {
       setSubmitting(false);
     }
   };
+
+  if (loadError) {
+    return (
+      <div className="flex min-h-[50vh] flex-col items-center justify-center p-8 bg-card rounded border border-destructive/20 shadow-sm space-y-3 text-center">
+        <AlertTriangle className="h-6 w-6 text-destructive" />
+        <span className="text-xs font-bold text-destructive">Unable to load course syllabus</span>
+        <span className="max-w-md text-xs text-muted-foreground">{loadError}</span>
+        <Button variant="outline" size="sm" onClick={() => window.location.reload()}>Retry</Button>
+      </div>
+    );
+  }
 
   if (!course) {
     return (
@@ -246,7 +231,6 @@ export function CurriculumEditor({ courseId }: { courseId: string }) {
   }
 
   const updateCourse = <K extends keyof CourseDraft>(key: K, value: CourseDraft[K]) => setCourse((current) => current ? ({ ...current, [key]: value } as CourseDraft) : null);
-  const isAcceptedState = course.status === "APPROVED" || course.status === "PUBLISHED" || course.status === "LOCKED";
 
   return (
     <>
@@ -346,15 +330,24 @@ export function CurriculumEditor({ courseId }: { courseId: string }) {
             </p>
           </div>
           <div className="flex items-center gap-2">
-            {!isAcceptedState ? (
+            {isEditableStatus && (
+              <span className={cn("text-[10px] font-semibold", autosave.state === "error" ? "text-destructive" : "text-muted-foreground")} aria-live="polite">
+                {autosave.state === "pending" && "Changes pending save"}
+                {autosave.state === "saving" && "Saving draft…"}
+                {autosave.state === "saved" && "Draft saved"}
+                {autosave.state === "error" && "Draft save failed"}
+              </span>
+            )}
+            {isEditableStatus ? (
               <>
                 <Button 
                   variant="outline" 
                   size="sm" 
-                  onClick={() => save(course)}
+                  onClick={() => void handleSaveDraft()}
+                  disabled={autosave.state === "saving" || autosave.state === "pending"}
                   className="h-9 px-3 text-xs font-bold border-border"
                 >
-                  Save Draft
+                  {autosave.state === "saving" ? "Saving…" : "Save Draft"}
                 </Button>
                 <Button 
                   size="sm" 
@@ -363,24 +356,24 @@ export function CurriculumEditor({ courseId }: { courseId: string }) {
                   className="h-9 px-3 text-xs font-bold"
                 >
                   {submitting && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
-                  Submit for Review
+                  {submitting ? "Submitting…" : "Submit for Review"}
                 </Button>
               </>
             ) : (
               <span className="inline-flex items-center rounded-sm bg-emerald-500/10 text-emerald-600 border border-emerald-500/25 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider">
-                Accepted Syllabus
+                Read-only Syllabus
               </span>
             )}
           </div>
         </div>
 
-        {isAcceptedState && (
+        {isReadOnly && (
           <div className="bg-emerald-500/10 border-b border-emerald-500/20 p-4 text-xs font-semibold text-emerald-800 dark:text-emerald-300 flex items-center gap-3 shrink-0">
             <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
             <div>
-              <div className="font-serif font-bold text-sm">Syllabus Approved (Accepted State)</div>
+              <div className="font-serif font-bold text-sm">Syllabus is read-only</div>
               <p className="mt-0.5 font-medium text-emerald-700/80 dark:text-emerald-300/80">
-                This course syllabus has been signed off and approved by the HOD/Admin. It is now locked in read-only accepted mode.
+                This submitted or accepted syllabus cannot be edited from this screen.
               </p>
             </div>
           </div>
@@ -394,7 +387,7 @@ export function CurriculumEditor({ courseId }: { courseId: string }) {
               ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20" 
               : "bg-destructive/10 text-destructive border-destructive/20"
           )}>
-            <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2">
               {submitStatus.type === "success" ? <CheckCircle2 className="h-4 w-4 shrink-0" /> : <AlertTriangle className="h-4 w-4 shrink-0" />}
               <span>{submitStatus.message}</span>
             </div>
@@ -404,6 +397,12 @@ export function CurriculumEditor({ courseId }: { courseId: string }) {
             >
               Dismiss
             </button>
+          </div>
+        )}
+
+        {workflowNote && course.status === "CHANGES_REQUESTED" && (
+          <div className="border-b border-amber-500/20 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300 shrink-0">
+            <span className="font-bold">Latest review note:</span> {workflowNote}
           </div>
         )}
 
@@ -453,13 +452,13 @@ export function CurriculumEditor({ courseId }: { courseId: string }) {
           {active === "basic" && (
             <Panel title="Basic Details" description="Official catalogue identification and course syllabus preamble.">
               <div className="grid gap-5 md:grid-cols-2">
-                <Field label="Subject Code" value={course.code} onChange={(value) => updateCourse("code", value)} error={!course.code ? "Required" : undefined} disabled={isAcceptedState} />
-                <Field label="Subject Name" value={course.title} onChange={(value) => updateCourse("title", value)} error={!course.title ? "Required" : undefined} disabled={isAcceptedState} />
-                <Select label="Course Type" value={course.course_type} onChange={(value) => updateCourse("course_type", value as CourseDraft["course_type"])} options={["THEORY", "LAB", "THEORY_LAB", "PROJECT", "ELECTIVE", "INTERDISCIPLINARY"]} disabled={isAcceptedState} />
-                <Field label="Faculty Coordinator Assigned" value={course.faculty_name} onChange={(value) => updateCourse("faculty_name", value)} disabled={isAcceptedState} />
-                <TextArea label="Prerequisites Coursework" value={course.pre_requisites} onChange={(value) => updateCourse("pre_requisites", value)} disabled={isAcceptedState} />
-                <TextArea label="Syllabus Preamble / Introduction" value={course.syllabus_intro} onChange={(value) => updateCourse("syllabus_intro", value)} disabled={isAcceptedState} />
-                <TextArea className="md:col-span-2" label="Course Learning Objectives" value={course.objectives} onChange={(value) => updateCourse("objectives", value)} error={course.objectives.length < 20 ? "Objective definitions too brief" : undefined} disabled={isAcceptedState} />
+                <Field label="Subject Code" value={course.code} onChange={(value) => updateCourse("code", value)} error={!course.code ? "Required" : undefined} disabled={catalogReadOnly} />
+                <Field label="Subject Name" value={course.title} onChange={(value) => updateCourse("title", value)} error={!course.title ? "Required" : undefined} disabled={catalogReadOnly} />
+                <Select label="Course Type" value={course.course_type} onChange={(value) => updateCourse("course_type", value as CourseDraft["course_type"])} options={["THEORY", "LAB", "THEORY_LAB", "PROJECT", "ELECTIVE", "INTERDISCIPLINARY"]} disabled={catalogReadOnly} />
+                <Field label="Faculty Coordinator Assigned" value={course.faculty_name} onChange={(value) => updateCourse("faculty_name", value)} disabled={catalogReadOnly} />
+                <TextArea label="Prerequisites Coursework" value={course.pre_requisites} onChange={(value) => updateCourse("pre_requisites", value)} disabled={isReadOnly} />
+                <TextArea label="Syllabus Preamble / Introduction" value={course.syllabus_intro} onChange={(value) => updateCourse("syllabus_intro", value)} disabled={isReadOnly} />
+                <TextArea className="md:col-span-2" label="Course Learning Objectives" value={course.objectives} onChange={(value) => updateCourse("objectives", value)} error={course.objectives.length < 20 ? "Objective definitions too brief" : undefined} disabled={isReadOnly} />
               </div>
             </Panel>
           )}
@@ -467,14 +466,14 @@ export function CurriculumEditor({ courseId }: { courseId: string }) {
           {active === "teaching" && (
             <Panel title="Teaching Scheme" description="Lecture, tutorial, and practical contact loads, with cumulative credit definitions.">
               <div className="grid gap-5 md:grid-cols-4">
-                <NumberField label="Lecture Hours/Week" value={course.lecture_hours} onChange={(value) => updateCourse("lecture_hours", value)} disabled={isAcceptedState} />
-                <NumberField label="Tutorial Hours/Week" value={course.tutorial_hours} onChange={(value) => updateCourse("tutorial_hours", value)} disabled={isAcceptedState} />
-                <NumberField label="Practical Hours/Week" value={course.practical_hours} onChange={(value) => updateCourse("practical_hours", value)} disabled={isAcceptedState} />
-                <NumberField label="Self Learning Hours/Week" value={course.self_learning_hours || 0} onChange={(value) => updateCourse("self_learning_hours", value)} disabled={isAcceptedState} />
-                <NumberField label="Lecture Credits" value={course.lecture_credits} step="0.5" onChange={(value) => updateCourse("lecture_credits", value)} disabled={isAcceptedState} />
-                <NumberField label="Tutorial Credits" value={course.tutorial_credits} step="0.5" onChange={(value) => updateCourse("tutorial_credits", value)} disabled={isAcceptedState} />
-                <NumberField label="Practical Credits" value={course.practical_credits} step="0.5" onChange={(value) => updateCourse("practical_credits", value)} disabled={isAcceptedState} />
-                <NumberField label="Total Assigned Credits" value={course.credits} step="0.5" onChange={(value) => updateCourse("credits", value)} disabled={isAcceptedState} />
+                <NumberField label="Lecture Hours/Week" value={course.lecture_hours} onChange={(value) => updateCourse("lecture_hours", value)} disabled={catalogReadOnly} />
+                <NumberField label="Tutorial Hours/Week" value={course.tutorial_hours} onChange={(value) => updateCourse("tutorial_hours", value)} disabled={catalogReadOnly} />
+                <NumberField label="Practical Hours/Week" value={course.practical_hours} onChange={(value) => updateCourse("practical_hours", value)} disabled={catalogReadOnly} />
+                <NumberField label="Self Learning Hours/Week" value={course.self_learning_hours || 0} onChange={(value) => updateCourse("self_learning_hours", value)} disabled={catalogReadOnly} />
+                <NumberField label="Lecture Credits" value={course.lecture_credits} step="0.5" onChange={(value) => updateCourse("lecture_credits", value)} disabled={catalogReadOnly} />
+                <NumberField label="Tutorial Credits" value={course.tutorial_credits} step="0.5" onChange={(value) => updateCourse("tutorial_credits", value)} disabled={catalogReadOnly} />
+                <NumberField label="Practical Credits" value={course.practical_credits} step="0.5" onChange={(value) => updateCourse("practical_credits", value)} disabled={catalogReadOnly} />
+                <NumberField label="Total Assigned Credits" value={course.credits} step="0.5" onChange={(value) => updateCourse("credits", value)} disabled={catalogReadOnly} />
               </div>
             </Panel>
           )}
@@ -482,9 +481,9 @@ export function CurriculumEditor({ courseId }: { courseId: string }) {
           {active === "exam" && (
             <Panel title="Examination Scheme" description="Assessment scheme marks, external test durations, and official passing rules.">
               <div className="grid gap-5 md:grid-cols-3">
-                <NumberField label="Internal Marks" value={course.internal_marks} onChange={(value) => updateCourse("internal_marks", value)} disabled={isAcceptedState} />
-                <NumberField label="External Exam Marks" value={course.external_marks} onChange={(value) => updateCourse("external_marks", value)} disabled={isAcceptedState} />
-                <NumberField label="ESE Duration (Hours)" value={course.duration_hours} step="0.5" onChange={(value) => updateCourse("duration_hours", value)} disabled={isAcceptedState} />
+                <NumberField label="Internal Marks" value={course.internal_marks} onChange={(value) => updateCourse("internal_marks", value)} disabled={catalogReadOnly} />
+                <NumberField label="External Exam Marks" value={course.external_marks} onChange={(value) => updateCourse("external_marks", value)} disabled={catalogReadOnly} />
+                <NumberField label="ESE Duration (Hours)" value={course.duration_hours} step="0.5" onChange={(value) => updateCourse("duration_hours", value)} disabled={catalogReadOnly} />
               </div>
             </Panel>
           )}
@@ -495,23 +494,23 @@ export function CurriculumEditor({ courseId }: { courseId: string }) {
               onChange={(val) => updateCourse("bloom_level", val)}
               outcomes={course.outcomes}
               onOutcomesChange={(outcomes) => updateCourse("outcomes", outcomes)}
-              disabled={isAcceptedState}
+              disabled={isReadOnly}
             />
           )}
           {active === "outcomes" && (
             <OutcomeEditor 
               outcomes={course.outcomes} 
               onChange={(outcomes) => updateCourse("outcomes", outcomes)} 
-              disabled={isAcceptedState}
+              disabled={isReadOnly}
             />
           )}
-          {active === "modules" && <ModuleEditor modules={course.modules} onChange={(modules) => updateCourse("modules", modules)} disabled={isAcceptedState} />}
-          {active === "experiments" && <ExperimentEditor experiments={course.experiments} onChange={(experiments) => updateCourse("experiments", experiments)} disabled={isAcceptedState} />}
-          {active === "assessments" && <AssessmentEditor assessments={course.assessments} onChange={(assessments) => updateCourse("assessments", assessments)} disabled={isAcceptedState} />}
+          {active === "modules" && <ModuleEditor modules={course.modules} onChange={(modules) => updateCourse("modules", modules)} disabled={isReadOnly} />}
+          {active === "experiments" && <ExperimentEditor experiments={course.experiments} onChange={(experiments) => updateCourse("experiments", experiments)} disabled={isReadOnly} />}
+          {active === "assessments" && <AssessmentEditor assessments={course.assessments} onChange={(assessments) => updateCourse("assessments", assessments)} disabled={isReadOnly} />}
           {active === "references" && (
             <div className="space-y-6">
-              <ReferenceEditor references={course.reference_books || []} onChange={(references) => updateCourse("reference_books", references)} disabled={isAcceptedState} />
-              <OnlineResourcesEditor resources={course.online_resources || []} onChange={(resources) => updateCourse("online_resources", resources)} disabled={isAcceptedState} />
+              <ReferenceEditor references={course.reference_books || []} onChange={(references) => updateCourse("reference_books", references)} disabled={isReadOnly} />
+              <OnlineResourcesEditor resources={course.online_resources || []} onChange={(resources) => updateCourse("online_resources", resources)} disabled={isReadOnly} />
             </div>
           )}
           {active === "comments" && <CommentsPanel course={course} />}
@@ -1298,12 +1297,20 @@ function RemoveButton({ onClick, disabled }: { onClick: () => void; disabled?: b
 }
 
 function validateCourse(course: CourseDraft) {
+  const hasText = (value: unknown) => typeof value === "string" && value.trim().length > 0;
+  const hasOutcome = course.outcomes?.some((row) => hasText(row.description));
+  const hasAssessment = course.assessments?.some((row) => hasText(row.component));
+  const hasModule = course.modules?.some((row) => hasText(row.title) && hasText(row.content));
+  const hasPracticalWork = course.experiments?.some((row) => hasText(row.title));
   const missing = [
-    !course.objectives && "Objectives",
-    course.outcomes.length === 0 && "Course outcomes",
-    course.modules.length === 0 && "Modules",
-    course.assessments.length === 0 && "Assessments",
-    (course.reference_books?.length || 0) === 0 && "References"
+    !hasText(course.objectives) && "Objectives",
+    !hasOutcome && "Course outcomes",
+    !hasAssessment && "Assessments",
+    course.course_type === "PROJECT"
+      ? (!hasModule && !hasPracticalWork ? "Project scope or practical work" : false)
+      : course.course_type !== "LAB" && !hasModule ? "Modules" : false,
+    course.course_type !== "LAB" && course.course_type !== "PROJECT" && !(course.reference_books || []).some((row) => hasText(row.title)) ? "References" : false,
+    (course.course_type === "LAB" || course.course_type === "THEORY_LAB") && !hasPracticalWork ? "Experiments or practical work" : false,
   ].filter(Boolean) as string[];
   return { missing };
 }

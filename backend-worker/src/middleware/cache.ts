@@ -35,6 +35,23 @@ export function memClear(prefix?: string) {
 // Layer 2: Cloudflare Edge Cache API middleware
 export function cacheMiddleware(ttlSeconds: number = 60): MiddlewareHandler {
   return async (c: Context, next) => {
+    const hasAuthCredentials = Boolean(
+      c.get("user") ||
+      c.req.header("authorization") ||
+      c.req
+        .header("cookie")
+        ?.split(";")
+        .some((part) => part.trim().startsWith("curriculum_access=")),
+    );
+
+    // URL-only shared cache keys are unsafe for authenticated responses,
+    // including protected routes where auth middleware has already set user.
+    if (hasAuthCredentials) {
+      await next();
+      c.res.headers.set("Cache-Control", "private, no-store");
+      return;
+    }
+
     // Only cache GET requests
     if (c.req.method !== "GET") {
       return next();

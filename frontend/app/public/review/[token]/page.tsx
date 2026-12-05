@@ -21,7 +21,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { A4Preview } from "@/components/curriculum/a4-preview";
 
-const API_URL = (process.env.NEXT_PUBLIC_API_URL ?? "https://curriculum-backend.collacou.workers.dev/api").replace(/\/api$/, "");
+import { API_ORIGIN as API_URL } from "@/lib/api-base";
 
 type ApiError = Error & { status?: number; code?: string | null; data?: any };
 

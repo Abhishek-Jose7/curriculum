@@ -37,6 +37,7 @@ function getNavForRole(role: AuthUser["role"]): NavItem[] {
 
   if (role === "HOD") return [
     ...base,
+    { href: "/admin/cohorts", label: "Cohort Catalog", icon: Users },
     { href: "/admin/schemes", label: "Schemes", icon: Layers },
     { href: "/courses", label: "All Courses", icon: BookOpen },
     { href: "/review", label: "Review Board", icon: CheckCircle2 },
@@ -47,6 +48,7 @@ function getNavForRole(role: AuthUser["role"]): NavItem[] {
 
   if (role === "ADMIN") return [
     ...base,
+    { href: "/admin/cohorts", label: "Cohort Catalog", icon: Users },
     { href: "/admin/schemes", label: "Schemes", icon: Layers },
     { href: "/courses", label: "All Courses", icon: BookOpen },
     { href: "/review", label: "Review Board", icon: CheckCircle2 },
@@ -219,6 +221,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     : seg.toUpperCase() === "REVIEW" ? "Review Board"
                     : seg.toUpperCase() === "PUBLISHING" ? "PDF Publisher"
                     : seg.toUpperCase() === "ARCHIVE" ? "Curriculum Archive"
+                    : seg.toUpperCase() === "COHORTS" ? "Cohort Catalog"
                     : seg.toUpperCase() === "ADMIN" ? "Admin Controls"
                     : seg;
                   return (
