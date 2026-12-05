@@ -7,11 +7,30 @@ import {
   TeachingComponentsRepository,
 } from "../repositories/schemes";
 import { cacheMiddleware, purgeEdgeCache } from "../middleware/cache";
-import type { Env, Variables } from "../types";
+import { requireRole } from "../middleware/auth";
+import { getCatalogSchemeAccess } from "./cohorts";
+import type { AuthUser, Env, Variables } from "../types";
 import type { YearOfStudy } from "../types/scheme";
 import { PAIR_SEMESTERS } from "../types/scheme";
 
 export const schemesRoutes = new Hono<{ Bindings: Env; Variables: Variables }>();
+schemesRoutes.use("*", requireRole("ADMIN", "HOD"));
+
+function ownsProgram(user: AuthUser, departmentId: string) {
+  return user.role === "ADMIN" || (user.role === "HOD" && !!user.department_id && String(user.department_id) === String(departmentId));
+}
+
+async function canReadScheme(db: D1Database, user: AuthUser, schemeId: string, departmentId: string) {
+  return ownsProgram(user, departmentId) || (await getCatalogSchemeAccess(db, schemeId))?.lead_user_id === user.id;
+}
+
+async function canEditElectives(db: D1Database, user: AuthUser, schemeId: string, electiveId?: string) {
+  const scheme = await SchemesRepository.get(db, schemeId);
+  if (!scheme) return false;
+  const catalog = await getCatalogSchemeAccess(db, schemeId);
+  if (user.role !== "ADMIN" && (catalog ? catalog.lead_user_id !== user.id : !ownsProgram(user, scheme.department_id))) return false;
+  return !electiveId || !!await db.prepare("SELECT 1 FROM scheme_electives WHERE scheme_id = ? AND id = ?").bind(schemeId, electiveId).first();
+}
 
 // 1. POST / (Create scheme)
 schemesRoutes.post("/", async (c) => {
@@ -30,8 +49,14 @@ schemesRoutes.post("/", async (c) => {
     return c.json({ error: "MISSING_REQUIRED_FIELDS", detail: "department_id and entering_year are required." }, 400);
   }
 
-  if (user.role === "HOD" && user.department_id && user.department_id !== body.department_id) {
+  if (!ownsProgram(user, body.department_id)) {
     return c.json({ error: "DEPARTMENT_MISMATCH", detail: "HOD cannot create scheme for another department." }, 403);
+  }
+  if (body.duplicate_from_scheme_id) {
+    const source = await SchemesRepository.get(c.env.DB, body.duplicate_from_scheme_id);
+    if (!source || String(source.department_id) !== String(body.department_id)) {
+      return c.json({ detail: "Choose a source scheme from this program." }, 400);
+    }
   }
 
   const exists = await SchemesRepository.existsForYear(c.env.DB, body.department_id, body.entering_year);
@@ -65,14 +90,15 @@ schemesRoutes.post("/", async (c) => {
 schemesRoutes.get("/", cacheMiddleware(60), async (c) => {
   const url = new URL(c.req.url);
   const department_id = url.searchParams.get("department_id");
-
-  if (department_id) {
-    const schemes = await SchemesRepository.listByDepartment(c.env.DB, department_id);
-    return c.json(schemes);
-  }
-
+  const user = c.get("user");
   const allSchemes = await c.env.DB
-    .prepare("SELECT * FROM curriculum_schemes ORDER BY entering_year DESC")
+    .prepare(`
+      SELECT s.* FROM curriculum_schemes s LEFT JOIN cohort_schemes cs ON cs.scheme_id = s.id
+      LEFT JOIN cohorts b ON b.id = cs.cohort_id
+      WHERE (? IS NULL OR s.department_id = ?)
+        AND (? = 'ADMIN' OR s.department_id = ? OR b.fe_hod_user_id = ?)
+      ORDER BY s.entering_year DESC
+    `).bind(department_id, department_id, user.role, user.department_id ?? "", user.id)
     .all();
   return c.json(allSchemes.results ?? []);
 });
@@ -83,6 +109,9 @@ schemesRoutes.get("/:id", cacheMiddleware(60), async (c) => {
   const scheme = await SchemesRepository.get(c.env.DB, id);
   if (!scheme) {
     return c.json({ detail: "Not found" }, 404);
+  }
+  if (!await canReadScheme(c.env.DB, c.get("user"), id, scheme.department_id)) {
+    return c.json({ detail: "Permission denied." }, 403);
   }
 
   const semesters = await c.env.DB
@@ -122,18 +151,22 @@ schemesRoutes.get("/:id/semesters/:number/courses", cacheMiddleware(45), async (
   const semNumber = parseInt(c.req.param("number"), 10);
 
   const semester = await c.env.DB
-    .prepare("SELECT id, number FROM semesters WHERE scheme_id = ? AND number = ?")
+    .prepare("SELECT id, number, department_id FROM semesters WHERE scheme_id = ? AND number = ?")
     .bind(schemeId, semNumber)
-    .first<{ id: string; number: number }>();
+    .first<{ id: string; number: number; department_id: string }>();
 
   if (!semester) {
     return c.json({ detail: "Semester not found" }, 404);
+  }
+  if (!await canReadScheme(c.env.DB, c.get("user"), schemeId, semester.department_id)) {
+    return c.json({ detail: "Permission denied." }, 403);
   }
 
   const coursesResult = await c.env.DB
     .prepare(
       `SELECT
-         c.*,
+         c.id, c.semester_id, c.code, c.title, c.course_type, c.status, c.vertical, c.sub_vertical,
+         c.code_is_custom, c.total_credits, c.credits, c.faculty_user_id,
          trim(coalesce(p.first_name,'') || ' ' || coalesce(p.last_name,'')) AS faculty_name
        FROM courses c
        LEFT JOIN profiles p ON c.faculty_user_id = p.id
@@ -170,7 +203,8 @@ schemesRoutes.patch("/:id/semesters/:number/finish-shell", async (c) => {
     return c.json({ detail: "Scheme not found" }, 404);
   }
 
-  if (user.role === "HOD" && user.department_id && user.department_id !== scheme.department_id) {
+  const catalog = await getCatalogSchemeAccess(c.env.DB, schemeId);
+  if (user.role !== "ADMIN" && (catalog ? catalog.lead_user_id !== user.id : !ownsProgram(user, scheme.department_id))) {
     return c.json({ error: "DEPARTMENT_MISMATCH", detail: "Department mismatch." }, 403);
   }
 
@@ -214,7 +248,7 @@ schemesRoutes.post("/:id/unlock-pair", async (c) => {
     return c.json({ detail: "Scheme not found" }, 404);
   }
 
-  if (user.role === "HOD" && user.department_id && user.department_id !== scheme.department_id) {
+  if (!ownsProgram(user, scheme.department_id)) {
     return c.json({ error: "DEPARTMENT_MISMATCH", detail: "Department mismatch." }, 403);
   }
 
@@ -225,6 +259,16 @@ schemesRoutes.post("/:id/unlock-pair", async (c) => {
   }
 
   const [semA, semB] = PAIR_SEMESTERS[yearOfStudy];
+  const catalog = await getCatalogSchemeAccess(c.env.DB, schemeId);
+  if (catalog && (!catalog.release_version || (semA > 2 && catalog.acknowledged_version !== catalog.release_version))) {
+    return c.json({ detail: "Release the subject catalog and acknowledge the handoff before opening this year." }, 409);
+  }
+  if (semA > 1) {
+    const priorPair = await c.env.DB.prepare(`
+      SELECT count(*) AS count FROM semesters WHERE scheme_id = ? AND number IN (?, ?) AND is_unlocked = 1
+    `).bind(schemeId, semA - 2, semA - 1).first<{ count: number }>();
+    if (priorPair?.count !== 2) return c.json({ detail: "Open the preceding year before opening this one." }, 409);
+  }
   const sems = await c.env.DB
     .prepare("SELECT * FROM semesters WHERE scheme_id = ? AND number IN (?, ?) ORDER BY number ASC")
     .bind(schemeId, semA, semB)
@@ -291,6 +335,10 @@ schemesRoutes.post("/:id/unlock-pair", async (c) => {
 // 7. GET /:id/compile-order
 schemesRoutes.get("/:id/compile-order", cacheMiddleware(60), async (c) => {
   const schemeId = c.req.param("id");
+  const scheme = await SchemesRepository.get(c.env.DB, schemeId);
+  if (!scheme || !await canReadScheme(c.env.DB, c.get("user"), schemeId, scheme.department_id)) {
+    return c.json({ detail: "Scheme not found." }, 404);
+  }
   const url = new URL(c.req.url);
   const yearOfStudy = (url.searchParams.get("year_of_study") || "SE") as YearOfStudy;
 
@@ -332,7 +380,7 @@ schemesRoutes.put("/:id/compile-order", async (c) => {
     return c.json({ detail: "Scheme not found" }, 404);
   }
 
-  if (user.role === "HOD" && user.department_id && user.department_id !== scheme.department_id) {
+  if (!ownsProgram(user, scheme.department_id)) {
     return c.json({ error: "DEPARTMENT_MISMATCH", detail: "Department mismatch." }, 403);
   }
 
@@ -385,7 +433,10 @@ schemesRoutes.put("/:id/compile-order", async (c) => {
 // 9. Electives Endpoints
 schemesRoutes.get("/:id/electives", cacheMiddleware(60), async (c) => {
   const schemeId = c.req.param("id");
-  await ElectivesRepository.seedDefaults(c.env.DB, schemeId);
+  const scheme = await SchemesRepository.get(c.env.DB, schemeId);
+  if (!scheme || !await canReadScheme(c.env.DB, c.get("user"), schemeId, scheme.department_id)) {
+    return c.json({ detail: "Scheme not found." }, 404);
+  }
   const rows = await ElectivesRepository.listForScheme(c.env.DB, schemeId);
 
   const tracks = rows.filter((r) => r.category === "TRACK");
@@ -402,11 +453,11 @@ schemesRoutes.get("/:id/electives", cacheMiddleware(60), async (c) => {
 
 schemesRoutes.post("/:id/electives", async (c) => {
   const user = c.get("user");
-  if (user.role !== "ADMIN" && user.role !== "HOD") {
+  const schemeId = c.req.param("id");
+  if (!await canEditElectives(c.env.DB, user, schemeId)) {
     return c.json({ detail: "Permission denied." }, 403);
   }
 
-  const schemeId = c.req.param("id");
   const body = await c.req.json<any>();
 
   if (!body.category || !["TRACK", "LAB", "AEC"].includes(body.category)) {
@@ -430,11 +481,11 @@ schemesRoutes.post("/:id/electives", async (c) => {
 
 schemesRoutes.put("/:id/electives/:electiveId", async (c) => {
   const user = c.get("user");
-  if (user.role !== "ADMIN" && user.role !== "HOD") {
+  const electiveId = c.req.param("electiveId");
+  if (!await canEditElectives(c.env.DB, user, c.req.param("id"), electiveId)) {
     return c.json({ detail: "Permission denied." }, 403);
   }
 
-  const electiveId = c.req.param("electiveId");
   const body = await c.req.json<any>();
 
   await ElectivesRepository.update(c.env.DB, electiveId, body);
@@ -443,11 +494,11 @@ schemesRoutes.put("/:id/electives/:electiveId", async (c) => {
 
 schemesRoutes.delete("/:id/electives/:electiveId", async (c) => {
   const user = c.get("user");
-  if (user.role !== "ADMIN" && user.role !== "HOD") {
+  const electiveId = c.req.param("electiveId");
+  if (!await canEditElectives(c.env.DB, user, c.req.param("id"), electiveId)) {
     return c.json({ detail: "Permission denied." }, 403);
   }
 
-  const electiveId = c.req.param("electiveId");
   await ElectivesRepository.delete(c.env.DB, electiveId);
   return c.json({ success: true });
 });
@@ -461,6 +512,9 @@ schemesRoutes.get("/:id/booklet-data", cacheMiddleware(60), async (c) => {
   const scheme = await SchemesRepository.get(c.env.DB, schemeId);
   if (!scheme) {
     return c.json({ detail: "Scheme not found" }, 404);
+  }
+  if (!ownsProgram(c.get("user"), scheme.department_id)) {
+    return c.json({ detail: "Permission denied." }, 403);
   }
 
   const department = await c.env.DB
@@ -515,12 +569,7 @@ schemesRoutes.get("/:id/booklet-data", cacheMiddleware(60), async (c) => {
     };
   });
 
-  // Ensure default electives are present (query first, seed only when empty)
-  let electivesRows = await ElectivesRepository.listForScheme(c.env.DB, schemeId);
-  if (electivesRows.length === 0) {
-    await ElectivesRepository.seedDefaults(c.env.DB, schemeId);
-    electivesRows = await ElectivesRepository.listForScheme(c.env.DB, schemeId);
-  }
+  const electivesRows = await ElectivesRepository.listForScheme(c.env.DB, schemeId);
   const electives = {
     tracks: electivesRows.filter((r) => r.category === "TRACK"),
     labs: electivesRows.filter((r) => r.category === "LAB"),

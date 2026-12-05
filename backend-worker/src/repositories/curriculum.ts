@@ -1,4 +1,4 @@
-import { BaseRepository, parseJson } from "./base";
+import { BaseRepository, normalizeValue, parseJson } from "./base";
 import type { CourseRow } from "../types";
 
 const courseFields = [
@@ -14,6 +14,21 @@ const courseFields = [
 export class CoursesRepository extends BaseRepository<CourseRow> {
   constructor(db: D1Database) {
     super(db, "courses", courseFields, ["semester_id", "faculty_user_id", "course_type", "status"]);
+  }
+
+  prepareDraftUpdate(id: string, input: Record<string, unknown>, previous: {
+    status: string;
+    faculty_user_id: string | null;
+    updated_at: string;
+  }) {
+    const timestamp = Math.max(Date.now(), (Date.parse(previous.updated_at) || 0) + 1);
+    const columns = courseFields.filter((column) => input[column] !== undefined);
+    const assignments = columns.map((column) => `"${column}" = ?`);
+    const values = columns.map((column) => normalizeValue(input[column]));
+    return this.db.prepare(`
+      UPDATE courses SET ${[...assignments, "updated_at = ?"].join(", ")}
+      WHERE id = ? AND status = ? AND updated_at = ? AND faculty_user_id IS ?
+    `).bind(...values, new Date(timestamp).toISOString(), id, previous.status, previous.updated_at, previous.faculty_user_id);
   }
 
   async list(query: Record<string, string | undefined> = {}) {
@@ -111,7 +126,7 @@ export class CoursesRepository extends BaseRepository<CourseRow> {
       this.db.prepare("SELECT * FROM course_teaching_components WHERE course_id = ? ORDER BY sort_order ASC").bind(id),
     ]);
 
-    const course = (courseResult.results ?? [])[0];
+    const course = (courseResult.results ?? [])[0] as CourseRow | undefined;
     if (!course) return null;
 
     const moduleRows = (modulesResult.results ?? []) as any[];
@@ -216,7 +231,7 @@ export class WorkflowRepository extends BaseRepository<Record<string, unknown>> 
   }
 }
 
-export function serializeCourse(row: Record<string, unknown>) {
+export function serializeCourse<T extends Record<string, unknown>>(row: T) {
   return {
     ...row,
     faculty: row.faculty_user_id,
@@ -226,10 +241,10 @@ export function serializeCourse(row: Record<string, unknown>) {
     total_marks: Number(row.internal_marks ?? 0) + Number(row.external_marks ?? 0),
     online_resources: parseJson(row.online_resources, []),
     section_order: parseJson(row.section_order, []),
-    outcomes: row.outcomes ?? [],
-    modules: row.modules ?? [],
-    experiments: row.experiments ?? [],
-    assessments: row.assessments ?? [],
-    reference_books: row.reference_books ?? [],
+    outcomes: Array.isArray(row.outcomes) ? row.outcomes : [],
+    modules: Array.isArray(row.modules) ? row.modules : [],
+    experiments: Array.isArray(row.experiments) ? row.experiments : [],
+    assessments: Array.isArray(row.assessments) ? row.assessments : [],
+    reference_books: Array.isArray(row.reference_books) ? row.reference_books : [],
   };
 }

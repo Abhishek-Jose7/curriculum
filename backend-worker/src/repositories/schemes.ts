@@ -116,10 +116,9 @@ export const SchemesRepository = {
 
         const newCourseId = crypto.randomUUID();
         const oldCode = sourceCourse.code || "";
-        const newCode =
-          oldCode.length >= 2
-            ? scheme_year_code + oldCode.slice(2)
-            : scheme_year_code + oldCode;
+        const newCode = sourceCourse.code_is_custom || sourceCourse.status !== "DRAFT" || !/^\d{2}[A-Z]+\d{2}[A-Z]{2,4}\d{2,4}$/.test(oldCode)
+          ? oldCode
+          : scheme_year_code + oldCode.slice(2);
 
         statements.push(
           db

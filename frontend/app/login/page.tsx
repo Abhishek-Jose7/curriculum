@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 
 import { useRouter } from "next/navigation"; // Not used anymore but keep for now if needed
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "https://curriculum-backend.collacou.workers.dev/api";
+import { API_URL } from "@/lib/api-base";
 const USER_STORAGE_KEY = "curriculum_user";
 
 const QUICK_LOGINS = [

@@ -224,7 +224,7 @@ export default function SchemeAuthorPage({ params }: { params: Promise<{ id: str
   async function loadCourses(semNumber: number) {
     try {
       setLoadingCourses(true);
-      const data = await apiFetch<SchemeCourseRow[]>(`/curriculum-schemes/${id}/semesters/${semNumber}/courses/`);
+      const data = await apiFetch<SchemeCourseRow[]>(`/curriculum-schemes/${id}/semesters/${semNumber}/courses`);
       setCourses(data);
     } catch (err: any) {
       console.error("Failed to load semester courses:", err);

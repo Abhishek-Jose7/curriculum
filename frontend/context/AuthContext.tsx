@@ -2,7 +2,7 @@
 
 import { createContext, useContext, useEffect, useState, useCallback } from "react";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "https://curriculum-backend.collacou.workers.dev/api";
+import { API_URL } from "@/lib/api-base";
 const USER_STORAGE_KEY = "curriculum_user";
 
 // Keep the same object identity when a refetch returns unchanged data so that

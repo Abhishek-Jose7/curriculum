@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { AppShell } from "@/components/layout/app-shell";
 import { RoleGuard } from "@/components/layout/role-guard";
 import { apiFetch } from "@/lib/api";
+import { resolveWorkerAsset as resolveAssetUrl } from "@/lib/api-base";
 import { useAuth } from "@/context";
 import {
   Download,
@@ -87,6 +88,14 @@ function RenderMetricsBadge({ metrics }: { metrics: string | Record<string, any>
     return (
       <span className="inline-flex items-center gap-1.5 text-[10px] font-mono font-bold text-amber-600 dark:text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded-sm border border-amber-500/20 uppercase tracking-wider">
         <Clock className="h-3 w-3 animate-spin text-amber-500" /> Render: Processing
+      </span>
+    );
+  }
+
+  if (rawStatus === "ready_for_print") {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-[10px] font-mono font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-500/10 px-2 py-0.5 rounded-sm border border-indigo-500/20 uppercase tracking-wider">
+        <Printer className="h-3 w-3" /> Ready for Print
       </span>
     );
   }
@@ -321,14 +330,14 @@ export default function ArchivePage() {
 
                             {/* Action Buttons */}
                             <div className="flex items-center gap-2 shrink-0 pt-2 md:pt-0 border-t md:border-t-0 border-border/40">
-                              {item.print_url && (
+                              {item.print_url?.includes("release_id=") && (
                                 <Button
                                   variant="outline"
                                   size="sm"
                                   asChild
                                   className="h-8 text-[10px] font-bold uppercase tracking-wider rounded-sm shrink-0 border-border hover:bg-muted"
                                 >
-                                  <a href={item.print_url} target="_blank" rel="noopener noreferrer">
+                                  <a href={resolveAssetUrl(item.print_url)} target="_blank" rel="noopener noreferrer">
                                     <Printer className="mr-1.5 h-3.5 w-3.5" /> Print Preview
                                   </a>
                                 </Button>
@@ -341,10 +350,13 @@ export default function ArchivePage() {
                                   asChild
                                   className="h-8 text-[10px] font-bold uppercase tracking-wider rounded-sm shrink-0 border-border hover:bg-muted"
                                 >
-                                  <a href={item.pdf_url} target="_blank" rel="noopener noreferrer">
+                                  <a href={resolveAssetUrl(item.pdf_url)} target="_blank" rel="noopener noreferrer">
                                     <Download className="mr-1.5 h-3.5 w-3.5" /> Download PDF
                                   </a>
                                 </Button>
+                              )}
+                              {!item.pdf_url && !item.print_url?.includes("release_id=") && (
+                                <span className="text-xs text-muted-foreground">Original file needs to be attached</span>
                               )}
                             </div>
                           </div>

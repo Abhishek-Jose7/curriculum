@@ -1,6 +1,7 @@
 "use client";
 
 import { Suspense, useEffect, useState, useCallback } from "react";
+import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Check, Loader2, MessageSquare, Send, X, ShieldAlert, FileText, CheckSquare, CornerDownRight, AlignLeft } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
@@ -11,6 +12,9 @@ import { A4Preview } from "@/components/curriculum/a4-preview";
 import { apiFetch } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { CourseDraft, ReviewerComment } from "@/types/curriculum";
+
+type PendingCourse = Pick<CourseDraft, "id" | "code" | "title" | "status" | "faculty_name" | "last_modified">;
+type ApprovalWorkflow = { note?: string; decision?: string; to_status?: string; created_at?: string };
 
 const sectionLabels: Record<string, string> = {
   basic: "Basic Details",
@@ -26,10 +30,12 @@ const sectionLabels: Record<string, string> = {
 
 function ReviewContent() {
   const searchParams = useSearchParams();
-  const courseId = searchParams.get("course") ?? "1";
+  const courseId = searchParams.get("course");
 
   const [course, setCourse] = useState<CourseDraft | null>(null);
   const [comments, setComments] = useState<ReviewerComment[]>([]);
+  const [pendingCourses, setPendingCourses] = useState<PendingCourse[]>([]);
+  const [latestNote, setLatestNote] = useState<string | null>(null);
   const [selected, setSelected] = useState("outcomes");
   const [draft, setDraft] = useState("");
   const [loading, setLoading] = useState(true);
@@ -40,15 +46,24 @@ function ReviewContent() {
 
   const fetchCourse = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
+      if (!courseId) {
+        const pending = await apiFetch<PendingCourse[] | { results?: PendingCourse[] }>("/courses/?status=SUBMITTED");
+        setPendingCourses(Array.isArray(pending) ? pending : pending.results ?? []);
+        return;
+      }
       const courseData = await apiFetch<CourseDraft>(`/courses/${courseId}/`);
       setCourse(courseData);
 
-      const commentsData = await apiFetch<{ results?: ReviewerComment[] } | ReviewerComment[]>(
-        `/reviewer-comments/?course_id=${courseId}`
-      );
+      const [commentsData, workflows] = await Promise.all([
+        apiFetch<{ results?: ReviewerComment[] } | ReviewerComment[]>(`/reviewer-comments/?course_id=${courseId}`),
+        apiFetch<ApprovalWorkflow[]>(`/approval-workflows/?course_id=${courseId}`),
+      ]);
       const commentsList = Array.isArray(commentsData) ? commentsData : commentsData.results ?? [];
       setComments(commentsList);
+      const latest = workflows.find((workflow) => workflow.note?.trim());
+      setLatestNote(latest?.note?.trim() ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load course");
     } finally {
@@ -67,7 +82,7 @@ function ReviewContent() {
       const newComment = await apiFetch<ReviewerComment>("/reviewer-comments/", {
         method: "POST",
         body: JSON.stringify({
-          course: course.id,
+          course_id: course.id,
           section_key: selected,
           section_label: sectionLabels[selected] ?? selected,
           body: draft,
@@ -95,6 +110,7 @@ function ReviewContent() {
 
   const handleWorkflowDecision = async (decision: "REQUEST_CHANGES" | "APPROVE") => {
     if (!course) return;
+    if (course.status !== "SUBMITTED" && course.status !== "UNDER_REVIEW") return;
     setDeciding(true);
     const note = decision === "REQUEST_CHANGES"
       ? prompt("Enter note for changes requested:") ?? ""
@@ -129,6 +145,37 @@ function ReviewContent() {
     );
   }
 
+  if (!courseId && !loading && !error) {
+    return (
+      <AppShell>
+        <div className="space-y-6 animate-fade-in text-left">
+          <div className="border-b border-border/80 pb-5">
+            <h2 className="text-xl font-serif font-bold text-foreground">Pending syllabus submissions</h2>
+            <p className="mt-1 text-xs text-muted-foreground font-semibold">Select a submitted syllabus to review. Only submitted workflows can be approved or returned.</p>
+          </div>
+          <div className="overflow-hidden border border-border bg-card shadow-sm rounded-sm">
+            {pendingCourses.length === 0 ? (
+              <div className="p-12 text-center text-xs font-semibold text-muted-foreground">No pending submissions.</div>
+            ) : (
+              <div className="divide-y divide-border/60">
+                {pendingCourses.map((pending) => (
+                  <Link key={pending.id} href={`/review?course=${encodeURIComponent(String(pending.id))}`} className="flex items-center justify-between gap-4 p-5 hover:bg-muted/40 transition-colors">
+                    <div>
+                      <div className="flex items-center gap-2"><span className="font-mono text-xs font-bold text-primary">{pending.code}</span><StatusBadge status={pending.status} /></div>
+                      <div className="mt-1 font-serif font-bold text-sm text-foreground">{pending.title}</div>
+                      <div className="mt-1 text-[10px] text-muted-foreground">Coordinator: {pending.faculty_name || "Unassigned"}</div>
+                    </div>
+                    <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-primary">Open review</span>
+                  </Link>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </AppShell>
+    );
+  }
+
   if (error || !course) {
     return (
       <AppShell>
@@ -151,6 +198,7 @@ function ReviewContent() {
   );
   const openCount = comments.filter((c) => !c.is_resolved).length;
   const resolvedCount = comments.filter((c) => c.is_resolved).length;
+  const canDecide = course.status === "SUBMITTED" || course.status === "UNDER_REVIEW";
 
   return (
     <AppShell>
@@ -183,7 +231,7 @@ function ReviewContent() {
             <div className="flex gap-2 shrink-0">
               <Button
                 variant="secondary"
-                disabled={deciding}
+                disabled={deciding || !canDecide}
                 onClick={() => void handleWorkflowDecision("REQUEST_CHANGES")}
                 className="h-9 text-xs font-bold uppercase tracking-wider border-rose-500/20 text-rose-600 hover:bg-rose-500/5 hover:border-rose-500/40 rounded-sm"
               >
@@ -191,7 +239,7 @@ function ReviewContent() {
                 Send Feedback
               </Button>
               <Button
-                disabled={deciding || openCount > 0}
+                disabled={deciding || !canDecide || openCount > 0}
                 onClick={() => void handleWorkflowDecision("APPROVE")}
                 title={openCount > 0 ? "Resolve all open comments before approving" : "Approve this course"}
                 className="h-9 text-xs font-bold uppercase tracking-wider rounded-sm"
@@ -201,6 +249,12 @@ function ReviewContent() {
               </Button>
             </div>
           </div>
+
+          {latestNote && (
+            <div className="border-b border-amber-500/20 bg-amber-500/10 px-6 py-3 text-xs text-amber-800 dark:text-amber-300">
+              <span className="font-bold">Latest workflow note:</span> {latestNote}
+            </div>
+          )}
 
           {/* Shaded print preview workspace desk */}
           <div className="flex-1 p-6 bg-secondary/30 dark:bg-secondary/10 overflow-hidden relative max-h-[calc(100vh-230px)] flex flex-col items-center justify-center">

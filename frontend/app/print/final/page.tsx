@@ -1,49 +1,16 @@
-import { CurriculumPrint } from "@/components/print/curriculum-print";
-import { DEFAULT_BOOKLET_DATA } from "@/lib/default-booklet-data";
+import { CurriculumPrint, type PublishedBooklet } from "@/components/print/curriculum-print";
 
-export default async function FinalCurriculumPrintPage({
-  searchParams,
-}: {
-  searchParams: Promise<{
-    version?: string;
-    department?: string;
-    scheme_id?: string;
-    year_of_study?: string;
-    academic_year?: string;
-  }>;
-}) {
-  const params = await searchParams;
-  const version = params.version || "FRCRCE-2-25";
-  const schemeId = params.scheme_id || "sch-ce-2025";
-  const yearOfStudy = params.year_of_study || "SE";
-  const departmentId = params.department || "1";
+import { API_URL } from "@/lib/api-base";
 
-  // Attempt server-side fetch from worker if reachable, otherwise fallback to DEFAULT_BOOKLET_DATA
-  let bookletData = DEFAULT_BOOKLET_DATA;
-  const apiUrl = process.env.NEXT_PUBLIC_API_URL || "https://curriculum-backend.collacou.workers.dev/api";
-
+export default async function FinalCurriculumPrintPage({ searchParams }: { searchParams: Promise<{ release_id?: string }> }) {
+  const { release_id: releaseId } = await searchParams;
+  if (!releaseId) return <CurriculumPrint error="Choose a released booklet from the curriculum archive." />;
   try {
-    const res = await fetch(`${apiUrl}/curriculum-schemes/${schemeId}/booklet-data?year_of_study=${yearOfStudy}`, {
-      cache: "no-store",
-    });
-    if (res.ok) {
-      const json = await res.json();
-      if (json && json.semesters) {
-        bookletData = json;
-      }
-    }
-  } catch (err) {
-    // Graceful offline fallback
-    console.warn("Could not fetch server-side booklet data, using default seed:", err);
+    const response = await fetch(`${API_URL}/published-curricula/${encodeURIComponent(releaseId)}/booklet/`, { cache: "no-store" });
+    if (!response.ok) throw new Error(`The published booklet request returned ${response.status}.`);
+    return <CurriculumPrint data={(await response.json()) as PublishedBooklet} />;
+  } catch (error) {
+    console.error("Unable to load published curriculum booklet", error);
+    return <CurriculumPrint error="The booklet could not be loaded. Return to the archive and open the release again." />;
   }
-
-  return (
-    <CurriculumPrint
-      initialData={bookletData}
-      version={version}
-      schemeId={schemeId}
-      yearOfStudy={yearOfStudy}
-      departmentId={departmentId}
-    />
-  );
 }
